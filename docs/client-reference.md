@@ -377,6 +377,22 @@ policy_ping_interval: 20 # Local Policy WebSocket keepalive interval, seconds
 policy_ping_timeout: 60 # Pong timeout, seconds; does not change deadline_ms
 ```
 
+### Which robot ran it
+
+Set `bot` to the robot's name in the Router's robot list (Admin → Robots):
+
+```yaml
+bot: FrodoBots YAM T0
+```
+
+Every evaluation then records that robot. A name the Router does not know yet is added
+to the list, at this site, the first time it is sent; the Router refuses a name that is
+registered as another embodiment or to another site. Earth Rovers need no setting: they
+send their FrodoBots slug (`adapter_config.bot_slug` or `--bot`). Without `bot`, the
+Router links the evaluation by station (the `evaluator` label matching a robot's station)
+or to the site's only robot of that embodiment, and otherwise leaves it unlinked. The
+field is sent only when set, so older Routers keep working.
+
 Keep the existing `cameras`, `robot_type`, adapter and control settings in that same
 file. `url` remains a supported alias for `router_url`; conflicting values are rejected.
 `--track` overrides config; resume uses the saved assignment's track and metadata.

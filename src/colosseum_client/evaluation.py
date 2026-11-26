@@ -273,6 +273,15 @@ def mission_goal(session, mission, checkpoint=None):
             'mission_slug': mission['slug'], 'checkpoint': int(target.get('sequence', len(checkpoints)))}
 
 
+def robot_name(config):
+    """The robot the Router records for each evaluation: bot in robot.yaml, else a rover's FrodoBots slug."""
+    if config.bot.strip():
+        return config.bot.strip()
+    if config.robot_type == ROVER_TYPE and not config.test:
+        return str(config.adapter_config.get('bot_slug') or '').strip()
+    return ''
+
+
 def select_rover_task(api, config):
     """Fine-tuning: the registered task for the chosen mission (prompting only among tasks of that mission)."""
     session = rover_session(config)
@@ -640,6 +649,9 @@ def run_evaluation(config, *, track=None, resume=None, abort=None, execute_actio
                     **({'country': config.country.strip().upper()} if config.country.strip() else {}),
                     'inference_mode': mode, 'test': config.test, 'recording': config.recording, 'max_steps': config.max_trial_steps,
                     'cameras': list(config.cameras), **({'task_id': task_id} if track == 'fine-tuning' else {})}
+                bot = robot_name(config)
+                if bot:
+                    request['bot'] = bot
                 if config.robot_type == ROVER_TYPE and track == 'open':
                     # Open Track rover trials name their destination; Fine-tuning tasks registered one.
                     request['goal'] = rover_goal(config)
