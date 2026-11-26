@@ -220,3 +220,23 @@ def test_country_override_rejects_invalid(tmp_path, country):
     path.write_text(yaml.safe_dump(dict(url='wss://router.example.com', token='clt_test', cameras={'head_image': '123'}, country=country)))
     with pytest.raises(ValueError, match='country'):
         RobotClientConfig.from_yaml(path)
+
+
+def test_bot_names_the_robot_and_rovers_default_to_their_slug(tmp_path):
+    from colosseum_client.evaluation import robot_name
+    path = tmp_path / 'robot.yaml'
+    path.write_text('url: ws://localhost\ntoken: test\ncameras: {head_image: "1"}\nrobot_type: yam\nbot: " FrodoBots YAM T0 "\n')
+    assert robot_name(RobotClientConfig.from_yaml(path)) == 'FrodoBots YAM T0'
+    path.write_text('url: ws://localhost\ntoken: test\ncameras: {head_image: "1"}\nrobot_type: yam\n')
+    assert robot_name(RobotClientConfig.from_yaml(path)) == ''
+    path.write_text('url: ws://localhost\ntoken: test\ncameras: {front_image: "front"}\nrobot_type: earth_rover_mini_plus\n'
+                    'adapter_config: {bot_slug: luke-notch-quirk}\n')
+    assert robot_name(RobotClientConfig.from_yaml(path)) == 'luke-notch-quirk'
+
+
+@pytest.mark.parametrize('setting', ['bot: 12', 'bot: "' + 'x' * 101 + '"', 'bot: "a\\tb"'])
+def test_invalid_bot(tmp_path, setting):
+    path = tmp_path / 'robot.yaml'
+    path.write_text('url: ws://localhost\ntoken: test\ncameras: {head_image: "123"}\n' + setting)
+    with pytest.raises(ValueError):
+        RobotClientConfig.from_yaml(path)

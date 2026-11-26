@@ -20,6 +20,8 @@ class RobotClientConfig:
     country: str = ""
     scene: str = ""
     evaluator: str = ""
+    # The physical robot this computer drives, by its name in the Router's robot list.
+    bot: str = ""
     track: str = ""
     policy_server_url: str = ""
     policy_ping_interval: int = 20
@@ -118,7 +120,7 @@ class RobotClientConfig:
             value.setdefault("cameras", {})
         allowed = {
             "policy_ping_interval", "policy_ping_timeout",
-            "institution", "country", "test", "use_local_action_contract", "scene", "evaluator", "track", "policy_server_url", "prepare_timeout",
+            "institution", "country", "test", "use_local_action_contract", "scene", "evaluator", "bot", "track", "policy_server_url", "prepare_timeout",
             "robot_type", "adapter", "adapter_config", "api_url", "evaluation_dir", "recording", "skip_upload", "max_trial_steps",
             "url", "dataset_url", "dataset_token", "dataset_token_file",
             "token", "llm_api_keys", "llm_account_logins", "llm_control_mode",
@@ -169,6 +171,7 @@ class RobotClientConfig:
             institution=value.get("institution", ""),
             country=value.get("country", ""),
             evaluator=value.get("evaluator", ""),
+            bot=value.get("bot") or "",
             track=value["track"],
             policy_server_url=value["policy_server_url"],
             policy_ping_interval=value.get("policy_ping_interval", cls.policy_ping_interval),
@@ -233,6 +236,8 @@ class RobotClientConfig:
             raise ValueError("scene must be a string of at most 4000 characters")
         if not isinstance(config.evaluator, str) or len(config.evaluator) > 200:
             raise ValueError("evaluator must be a string of at most 200 characters")
+        if not isinstance(config.bot, str) or len(config.bot.strip()) > 100 or any(ord(c) < 32 for c in config.bot):
+            raise ValueError("bot must be the robot's name: at most 100 printable characters")
         if config.prepare_timeout > 1800:
             raise ValueError("prepare_timeout must not exceed 1800 seconds")
         if not isinstance(config.institution, str) or len(config.institution) > 200 or any(ord(c) < 32 for c in config.institution):
