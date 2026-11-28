@@ -88,7 +88,29 @@
     }
     function setFollow(value) { follow = !!value; if (follow && rover) pan(rover.getLatLng()); }
     function clearTrail() { trail.setLatLngs([]); }
-    return { init, setCheckpoints, setGoal, updateRover, target, setFollow, clearTrail };
+    // An Open track comparison: each side's trial path in its colour, and where Trial A started.
+    const SIDE_COLOURS = { A: '#4565d8', B: '#c2457f' };
+    let paths = {}, startMarker = null;
+    function setComparison(sides) {
+      Object.keys(SIDE_COLOURS).forEach(side => {
+        const points = (sides && sides[side] && sides[side].path) || [];
+        if (!paths[side]) paths[side] = L.polyline([], { color: SIDE_COLOURS[side], weight: 4, opacity: 0.85 }).addTo(map);
+        paths[side].setLatLngs(points);
+      });
+      const start = sides && sides.A && sides.A.start;
+      if (start && !startMarker) {
+        startMarker = L.marker(start, { icon: L.divIcon({ className: '', html: '<div class="start-marker" title="Where Trial A started"></div>', iconSize: [22, 22], iconAnchor: [11, 11] }), zIndexOffset: 800 }).addTo(map);
+      } else if (start) startMarker.setLatLng(start);
+      else if (startMarker) { map.removeLayer(startMarker); startMarker = null; }
+    }
+    function destinationInfo() {  // the destination checkpoint and whether it is the mission's start (an out-and-back return)
+      const cp = checkpoints.find(c => c.sequence === destination);
+      if (!cp) return null;
+      const first = checkpoints[0];
+      return { sequence: cp.sequence, lat: cp.lat, lng: cp.lng, isStart: !!first && first.sequence !== cp.sequence && first.lat === cp.lat && first.lng === cp.lng, all: checkpoints };
+    }
+    function roverLatLng() { return rover ? rover.getLatLng() : null; }
+    return { init, setCheckpoints, setGoal, updateRover, target, setFollow, clearTrail, setComparison, destinationInfo, roverLatLng };
   })();
 
   function distanceM(aLat, aLng, bLat, bLng) {  // haversine
@@ -306,7 +328,7 @@
   $('clearTrail').onclick = () => RoverMap.clearTrail();
 
   function renderPrompt(p) {
-    $('promptCard').hidden = !p; if (!p) return;
+    $('promptCard').hidden = !p || OpenTrack.handles(p, state); if ($('promptCard').hidden) return;
     if (p.id === lastPrompt) return; lastPrompt = p.id;
     $('promptText').textContent = p.prompt; $('choices').innerHTML = ''; $('freeText').hidden = !!p.options;
     (p.options || []).forEach(o => { const b = document.createElement('button'); b.textContent = o.label; b.className = 'primary'; b.onclick = () => api('/api/answer', { value: o.value }); $('choices').appendChild(b); });
@@ -383,13 +405,242 @@
     } catch (e) { $('error').textContent = 'Copy failed: ' + (e.message || e); }
   };
 
+  /* ---------- Open track comparison (A vs B, run back to back) ---------- */
+  // The flow's questions become steps: instruction, Trial A, drive back, Trial B, compare, submitted.
+  // Not blind: the operator picks the evaluation, so each side's model is shown as soon as it loads.
+  const OpenTrack = (function () {
+    const STEPS = ['Instruction', 'Trial A', 'Drive back', 'Trial B', 'Compare', 'Submitted'];
+    const HANDLED = ['instruction', 'scene', 'restore', 'confirm', 'score', 'difficulty', 'preference', 'feedback', 'continue'];
+    const MODELS = { 'gpt-6.2-astra': 'GPT-6.2 Astra', 'claude-opus-5-5': 'Claude Opus 5.5' };
+    const RUBRIC = [['0', 'No progress'], ['1', 'Left the start area toward the goal'], ['2', 'Substantial progress'],
+      ['3', 'Reached the destination without completing (no done, contact or help)'], ['4', 'Full success: declared done there, no collision or help']];
+    const OUTCOMES = { 'policy stopped': 'Policy ended the run (done or gave up)', 'time limit': 'Hit the time limit', aborted: 'Aborted by the operator' };
+    const NEAR_M = 5;
+    let rendered = '', queued = {}, preference = null, nextLeg = null;
+    const esc = text => String(text == null ? '' : text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const answer = value => api('/api/answer', { value });
+    const store = { get(key, fallback) { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch (e) { return fallback; } },
+      set(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* private window */ } } };
+
+    function modelName(c, side) {
+      const s = c.sides[side];
+      if (s.model) return MODELS[s.model] || s.model;
+      return s.provider ? s.provider + ' model (loading)' : 'Loads when the trial starts';
+    }
+    function chip(c, side) { return `<span class="side${side}"><span class="side-chip">Trial ${side}</span></span> <span class="model">${esc(modelName(c, side))}</span>`; }
+    function step(s) {
+      const c = s.comparison, p = s.pending;
+      if (!c || s.session_track !== 'open') return null;
+      if (p && HANDLED.includes(p.kind)) {
+        if (p.kind === 'instruction' || p.kind === 'scene') return { key: 'instruction', stage: 0 };
+        if (p.kind === 'restore') return { key: 'ready', side: p.side, stage: p.side === 'B' ? 2 : 1 };
+        if (p.kind === 'confirm') return { key: 'confirm', side: c.side, stage: c.side === 'B' ? 3 : 1 };
+        if (p.kind === 'score') return { key: 'score', side: p.side, stage: p.side === 'B' ? 3 : 1 };
+        if (p.kind === 'difficulty') return { key: 'difficulty', stage: 1 };
+        if (p.kind === 'preference' || p.kind === 'feedback') return { key: 'compare', stage: 4 };
+        if (p.kind === 'continue') return { key: 'done', stage: 5 };
+      }
+      if (p) return null;  // an unexpected question: the generic prompt card shows it
+      if (!s.running) return c.submitted ? { key: 'finished', stage: 5 } : null;  // the session has ended
+      if (s.trial) return { key: 'running', side: c.side, stage: c.side === 'B' ? 3 : 1 };
+      if (c.submitted) return { key: 'uploading', stage: 5 };
+      if (c.side) return { key: 'working', side: c.side, stage: c.side === 'B' ? 3 : 1 };
+      return { key: 'starting', stage: 0 };
+    }
+    function handles(p, s) { return !!(p && s && s.session_track === 'open' && s.comparison && HANDLED.includes(p.kind)); }
+    function fix(s) {
+      const t = s.telemetry; if (!t) return null;
+      const lat = Number(t.latitude), lng = Number(t.longitude);
+      return isFinite(lat) && isFinite(lng) && (Math.abs(lat) > 1e-9 || Math.abs(lng) > 1e-9) ? [lat, lng] : null;
+    }
+    function destination(c) {
+      const g = c.destination;
+      if (g && isFinite(g.latitude)) return { lat: g.latitude, lng: g.longitude, label: g.checkpoint ? 'checkpoint ' + g.checkpoint : 'the goal' };
+      const d = RoverMap.destinationInfo();
+      return d ? { lat: d.lat, lng: d.lng, label: 'checkpoint ' + d.sequence } : null;
+    }
+    function suggestions() {
+      const d = RoverMap.destinationInfo();
+      const where = !d ? 'to the destination checkpoint' : d.isStart ? `back to the start (checkpoint ${d.sequence})` : `to checkpoint ${d.sequence}`;
+      const made = [`Drive ${where} and stop there.`, `Drive ${where}, staying on the paved path, and stop there.`,
+        `Drive ${where} without touching the planters or kerbs, and stop.`, `Drive ${where}, giving people and scooters room, and stop there.`];
+      const recent = store.get('rc-rover-instructions', []).filter(text => !made.includes(text));
+      return made.concat(recent).slice(0, 8);
+    }
+    function otherLeg() {  // out and back: the next comparison drives to the other end of the route
+      const d = RoverMap.destinationInfo();
+      if (!d) return null;
+      const others = d.all.filter(cp => cp.lat !== d.lat || cp.lng !== d.lng);
+      return others.length ? Math.max(...others.map(cp => cp.sequence)) : null;
+    }
+    function figures(c, side) {
+      const v = c.sides[side], rows = [];
+      rows.push(['Score', v.score == null ? '—' : `<b>${v.score}/4</b>`]);
+      rows.push(['How it ended', esc(OUTCOMES[v.outcome] || v.outcome || '—')]);
+      rows.push(['Time', v.seconds == null ? '—' : `${Math.round(v.seconds)} s`]);
+      rows.push(['Distance driven', v.driven_m == null ? '—' : `${v.driven_m} m`]);
+      rows.push(['Left to the destination', v.goal_m == null ? '—' : `${v.goal_m} m` + (v.start_goal_m != null ? ` <small class="muted">(started ${v.start_goal_m} m away)</small>` : '')]);
+      return '<table>' + rows.map(([k, val]) => `<tr><td>${k}</td><td>${val}</td></tr>`).join('') + '</table>';
+    }
+
+    function body(st, s) {
+      const c = s.comparison, side = st.side;
+      switch (st.key) {
+        case 'instruction': {
+          const scene = store.get('rc-rover-scene:' + (s.bot || ''), '');
+          const d = destination(c);
+          return `<div class="lead">Write what the rover should do. Both models get the same instruction and start from the same place; the Router picks which runs first.</div>
+            <label>Instruction<textarea id="abInstruction" placeholder="Drive to checkpoint 2 and stop there."></textarea></label>
+            <div class="sugg">${suggestions().map(t => `<button type="button" data-text="${esc(t)}">${esc(t)}</button>`).join('')}</div>
+            <label>Scene<input id="abScene" value="${esc(scene)}" placeholder="Wuhan plaza, paved, pedestrians and scooters, hedge planters with kerbs"></label>
+            <div class="muted">Destination: ${d ? esc(d.label) : 'the checkpoint chosen below'}${d && fix(s) ? ` · ${Math.round(distanceM(fix(s)[0], fix(s)[1], d.lat, d.lng))} m from the rover` : ''}.</div>
+            <div class="row"><button class="primary big" id="abBegin">Start comparison</button></div>`;
+        }
+        case 'ready':
+          if (side === 'B') return `<div>${chip(c, 'B')}</div>
+            <div class="lead">Drive the rover back to where Trial A started, facing the route, with the d-pad or WASD (the Drive card). Look at the camera at every move; never trust GPS alone.</div>
+            <div class="figures"><div><small>From Trial A's start</small><span id="abBack" class="timer">—</span></div><div><small>To the destination</small><span id="abGoal">—</span></div></div>
+            <div class="checklist"><span>☐ Back at Trial A's start (the blue dot), facing the route</span><span>☐ Nobody in the rover's way</span></div>
+            <div class="row"><button class="primary big" id="abGo">Start Trial B</button></div>`;
+          return `<div>${chip(c, 'A')}</div>
+            <div class="lead">Check the rover is at the start, facing the route.</div>
+            <div class="figures"><div><small>To the destination</small><span id="abGoal">—</span></div></div>
+            <div class="checklist"><span>☐ Rover at the start, facing the route</span><span>☐ Nobody in the rover's way</span></div>
+            <div class="row"><button class="primary big" id="abGo">Start Trial A</button></div>`;
+        case 'confirm':
+          return `<div>${chip(c, side)}</div><div class="lead"><b>The rover is about to drive.</b> Keep its path clear; STOP aborts the trial.</div>
+            <div class="row"><button id="abCancel">Cancel</button><button class="primary big" id="abConfirm">Start</button></div>`;
+        case 'running':
+          return `<div>${chip(c, side)}</div>
+            <div class="figures"><div><small>Running for</small><span id="abTimer" class="timer">—</span></div><div><small>To the destination</small><span id="abGoal">—</span></div><div><small>Driven</small><span id="abDriven">—</span></div></div>
+            <div class="row"><button class="danger kill" id="abStop">STOP · abort Trial ${side}</button></div>`;
+        case 'working':
+          return `<div>${chip(c, side)}</div><div class="muted" id="abWork">Working…</div>`;
+        case 'score':
+          return `<div>${chip(c, side)}</div><div class="lead">How did Trial ${side} do?</div>${figures(c, side)}
+            <div class="rubric">${RUBRIC.map(([v, text]) => `<button type="button" data-score="${v}"><b>${v}</b><small>${esc(text)}</small></button>`).join('')}</div>`;
+        case 'difficulty':
+          return `<div class="lead">How hard is this instruction here? 1 is easiest, 10 hardest. Asked once per comparison.</div>
+            <div class="scale10">${Array.from({ length: 10 }, (_, i) => `<button type="button" data-difficulty="${i + 1}">${i + 1}</button>`).join('')}</div>`;
+        case 'compare':
+          return `<div class="lead">Which trial was better? First by the score, then by how cleanly and safely it drove, then by time.</div>
+            <div class="vs"><div class="side sideA">${chip(c, 'A')}${figures(c, 'A')}</div><div class="side sideB">${chip(c, 'B')}${figures(c, 'B')}</div></div>
+            <div class="pref"><button type="button" class="pa" data-pref="A">A was better</button><button type="button" data-pref="tie">About the same</button><button type="button" class="pb" data-pref="B">B was better</button></div>
+            <label>Feedback (optional)<textarea id="abFeedback" placeholder="What each did: hesitations, close passes, how it handled people."></textarea></label>
+            <div class="row"><button class="primary big" id="abSubmit" disabled>Submit comparison</button></div>`;
+        case 'uploading':
+          return `<div class="lead ok">Submitted. Uploading the recordings…</div><div class="muted" id="abUpload"></div>`;
+        case 'done':
+        case 'finished': {
+          const leg = otherLeg(), ended = st.key === 'finished';
+          const again = ended ? `<button id="abAgain">New comparison, same destination</button>` : `<button id="abFinish">Finish</button>`;
+          return `<div class="lead ok">Submitted: ${esc(modelName(c, 'A'))} (A) vs ${esc(modelName(c, 'B'))} (B), preference ${esc(c.preference === 'tie' ? 'about the same' : c.preference || '—')}.</div>
+            <div class="vs"><div class="side sideA">${chip(c, 'A')}${figures(c, 'A')}</div><div class="side sideB">${chip(c, 'B')}${figures(c, 'B')}</div></div>
+            <div class="row">${leg ? `<button class="primary big" id="abNext" data-leg="${leg}">Next comparison: other leg (to checkpoint ${leg})</button>` : ''}${again}</div>`;
+        }
+        default:
+          return '<div class="muted">Starting the comparison…</div>';
+      }
+    }
+
+    function wire(st, s) {
+      const p = s.pending;
+      const on = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
+      document.querySelectorAll('#abBody [data-text]').forEach(b => { b.onclick = () => { $('abInstruction').value = b.dataset.text; $('abInstruction').focus(); }; });
+      on('abBegin', () => {
+        const text = $('abInstruction').value.trim(), scene = $('abScene').value.trim();
+        if (!text) { $('abInstruction').focus(); return; }
+        store.set('rc-rover-scene:' + (s.bot || ''), scene);
+        store.set('rc-rover-instructions', [text].concat(store.get('rc-rover-instructions', []).filter(t => t !== text)).slice(0, 6));
+        queued.scene = scene || '—';
+        $('abBegin').disabled = true;
+        if (state.pending && state.pending.kind === 'scene') { answer(queued.scene); delete queued.scene; } else answer(text);
+      });
+      on('abGo', () => { $('abGo').disabled = true; answer(''); });
+      on('abConfirm', () => { $('abConfirm').disabled = true; answer('y'); });
+      on('abCancel', () => answer('n'));
+      on('abStop', () => api('/api/abort', {}));
+      document.querySelectorAll('#abBody [data-score]').forEach(b => { b.onclick = () => { b.parentNode.querySelectorAll('button').forEach(x => { x.disabled = true; }); answer(b.dataset.score); }; });
+      document.querySelectorAll('#abBody [data-difficulty]').forEach(b => { b.onclick = () => { b.parentNode.querySelectorAll('button').forEach(x => { x.disabled = true; }); answer(b.dataset.difficulty); }; });
+      preference = null;
+      document.querySelectorAll('#abBody [data-pref]').forEach(b => { b.onclick = () => {
+        preference = b.dataset.pref;
+        document.querySelectorAll('#abBody [data-pref]').forEach(x => x.classList.toggle('sel', x === b));
+        $('abSubmit').disabled = false;
+      }; });
+      on('abSubmit', () => {
+        if (!preference) return;
+        $('abSubmit').disabled = true;
+        queued.feedback = $('abFeedback').value.trim();
+        if (state.pending && state.pending.kind === 'feedback') { answer(queued.feedback); delete queued.feedback; } else answer(preference);
+      });
+      // While the session asks to continue, answering no ends it and render() starts the next one;
+      // once it has ended, the next session starts straight away.
+      on('abNext', () => { nextLeg = $('abNext').dataset.leg; if (s.running) answer('n'); });
+      on('abAgain', () => { nextLeg = $('checkpoint').value || 'same'; });
+      on('abFinish', () => answer('n'));
+    }
+
+    function tick(st, s) {  // the live figures, refreshed on every poll without redrawing the step
+      const c = s.comparison, here = fix(s), d = destination(c);
+      if ($('abGoal')) $('abGoal').textContent = here && d ? Math.round(distanceM(here[0], here[1], d.lat, d.lng)) + ' m' : '—';
+      if ($('abTimer')) { const v = c.sides[st.side]; $('abTimer').textContent = v && v.seconds != null ? Math.round(v.seconds) + ' s' : '—'; }
+      if ($('abDriven')) { const v = c.sides[st.side]; $('abDriven').textContent = v && v.driven_m != null ? v.driven_m + ' m' : '—'; }
+      if ($('abBack')) {
+        const start = c.sides.A.start;
+        if (here && start) {
+          const m = distanceM(here[0], here[1], start[0], start[1]);
+          $('abBack').textContent = m.toFixed(1) + ' m'; $('abBack').className = 'timer ' + (m <= NEAR_M ? 'near' : 'far');
+        } else $('abBack').textContent = start ? 'no GPS fix' : 'Trial A start unknown';
+      }
+      if ($('abWork')) $('abWork').textContent = (s.log || []).slice(-1)[0] || 'Working…';
+      if ($('abUpload')) $('abUpload').textContent = c.upload ? 'Uploading dataset ' + c.upload : '';
+    }
+
+    function render(s) {
+      const card = $('abCard'), st = step(s);
+      // The next leg starts once the session that submitted the last comparison has ended.
+      if (nextLeg && !s.running) {
+        const leg = nextLeg === 'same' ? '' : nextLeg; nextLeg = null;
+        $('track').value = 'open';
+        if (leg) { $('checkpoint').value = leg; $('checkpoint').onchange(); }
+        rendered = '';
+        api('/api/start', { bot: $('bot').value.trim(), mission: $('mission').value, checkpoint: leg, track: 'open', execute: $('execute').value === '1' })
+          .then(data => { if (data.error) $('error').textContent = data.error; });
+        return;
+      }
+      if (!st) {
+        card.hidden = true; rendered = '';
+        RoverMap.setComparison(s.comparison && s.session_track === 'open' ? s.comparison.sides : null);
+        return;
+      }
+      card.hidden = false;
+      const c = s.comparison, p = s.pending;
+      // Answers typed on an earlier step go to the follow-up question as soon as it is asked.
+      if (p && p.kind === 'scene' && 'scene' in queued) { answer(queued.scene); delete queued.scene; }
+      if (p && p.kind === 'feedback' && 'feedback' in queued) { answer(queued.feedback); delete queued.feedback; }
+      $('abSteps').innerHTML = STEPS.map((name, i) => `<span class="${i < st.stage ? 'done' : i === st.stage ? 'now' : ''}">${name}</span>`).join('');
+      // One drawing per step: the scene question follows the instruction, and feedback follows the
+      // preference, on the same form, so a new question id alone must not wipe what was typed.
+      const key = st.key + '|' + (st.side || '');
+      if (key !== rendered) {
+        rendered = key;
+        $('abBody').innerHTML = body(st, s);
+        wire(st, s);
+      }
+      tick(st, s);
+      RoverMap.setComparison(c.sides);
+    }
+    return { render, handles };
+  })();
+
   async function poll() {
     try {
       const s = await api('/api/state');
       state = s;
       $('phase').textContent = `${s.robot_type} · ${s.phase}` + (s.mission ? ` · mission ${s.mission}` : '');
       if (!$('bot').value && s.bot) $('bot').value = s.bot;
-      if (s.track && !$('track').dataset.set) { $('track').value = s.track; $('track').dataset.set = '1'; }
+      if (s.track && !$('track').dataset.set) { $('track').value = s.session_track || s.track; $('track').dataset.set = '1'; }
       $('start').disabled = s.running; $('abort').disabled = !s.running; $('stop').disabled = !s.running;
       const linked = s.link_phase === 'connected' || s.link_phase === 'connecting';
       $('connectBtn').hidden = linked; $('disconnectBtn').hidden = !linked; $('disconnectBtn').disabled = s.running || s.link_phase === 'connecting';
@@ -399,6 +650,7 @@
         s.link_phase === 'connecting' ? '<span class="muted">connecting…</span>' :
         s.link_phase === 'error' ? '<span class="err">' + (s.link_error || 'connection failed') + '</span>' : '<span class="muted">not connected</span>'}`;
       renderPrompt(s.pending);
+      OpenTrack.render(s);
       $('log').textContent = s.log.join('\n'); $('log').scrollTop = $('log').scrollHeight;
       $('error').textContent = s.error || '';
       RoverVideo.sync(s.connected ? s.video : null, s.connected);

@@ -278,3 +278,109 @@ def test_diagnostics_and_events_reach_the_page(page):
     call('/api/disconnect', {})
     assert any(line.endswith('Disconnected from the rover') for line in state(call)['events'])
     assert state(call)['diagnostics'] is None
+
+
+def test_open_track_questions_are_classified_for_the_comparison_steps():
+    cases = {
+        'Instruction:': ('instruction', None), 'Scene / setup:': ('scene', None),
+        '\nA: restore the scene to its initial setup, then press Enter to start.': ('restore', 'A'),
+        'B: restore the scene to its initial setup, then press Enter to start.': ('restore', 'B'),
+        'Confirm this physical trial may initialize the robot and start (y/n):': ('confirm', None),
+        'B navigation score (0-4):': ('score', 'B'), 'trial navigation score (0-4):': ('score', 'trial'),
+        'Task difficulty (1-10; 1 easiest, 10 hardest):': ('difficulty', None),
+        'Preference (A/B/tie):': ('preference', None), 'Feedback (optional):': ('feedback', None),
+        'Continue with the next evaluation? (y/n):': ('continue', None), 'Bot slug:': (None, None)}
+    for prompt, expected in cases.items():
+        assert rover_ui.classify_prompt(prompt) == expected, prompt
+
+
+def test_open_track_comparison_follows_each_side(page, monkeypatch, tmp_path):
+    """Not blind: each side's model, path, time and result reach the page, then the answers, then the upload."""
+    operator, call = page
+    monkeypatch.setattr(operator, 'router_ok', lambda: True)
+    monkeypatch.setattr(rover_ui, 'PATH_SAMPLE_S', 0.01)
+    position = {'fix': None}
+    monkeypatch.setattr(operator, '_fix', lambda: position['fix'])
+    goal = {'type': 'gps', 'latitude': 30.4826832, 'longitude': 114.3026047, 'mission_slug': 'mission-1', 'checkpoint': 2}
+    folder = tmp_path / 'ev_1'
+
+    def trial(side, model, points, ending):
+        e.ask(f'\n{side}: restore the scene to its initial setup, then press Enter to start.', options=[('', 'Start trial')])
+        host = 'api.anthropic.com' if model.startswith('claude') else 'api.openai.com'
+        print(f'Prepared model: https://{host}/v1@rover-v2 (base_velocity).')
+        position['fix'] = points[0]
+        operator._claimed()
+        (folder / f'run_{side}').mkdir()
+        (folder / f'run_{side}' / 'policy.json').write_text(json.dumps({'run_id': f'run_{side}', 'model': {'name': model}}))
+        for point in points[1:]:
+            time.sleep(0.05)
+            position['fix'] = point
+        time.sleep(0.05)
+        print(ending)
+        operator._released()
+        e.ask(f'{side} navigation score (0-4): ', options=[(str(n), str(n)) for n in range(5)])
+
+    def fake_run(cfg, **kwargs):
+        e.ask('Instruction: ')
+        e.ask('Scene / setup: ')
+        folder.mkdir()
+        (folder / 'manifest.json').write_text(json.dumps({'assignment': {
+            'id': 'ev_1', 'track': 'open', 'task': {'instruction': 'Drive to checkpoint 2', 'goal': goal},
+            'runs': [{'id': 'run_A', 'side': 'A'}, {'id': 'run_B', 'side': 'B'}]}}))
+        route = [[30.4824371, 114.3026428], [30.4825271, 114.3026428], [30.4826171, 114.3026428]]
+        trial('A', 'claude-opus-5-5', route, 'Policy declared the task done; its stop command was executed.')
+        e.ask('Task difficulty (1-10; 1 easiest, 10 hardest): ')
+        trial('B', 'gpt-6.2-astra', route[:2], 'Trial reached its 300s navigation timeout.')
+        e.ask('Preference (A/B/tie): ', options=[('A', 'A'), ('B', 'B'), ('tie', 'Tie')])
+        e.ask('Feedback (optional): ')
+        print('Evaluation result submitted.')
+        print('Uploading dataset 3/7: meta/info.json')
+        e.ask('Continue with the next evaluation? (y/n): ', options=[('y', 'Yes'), ('n', 'No')])
+
+    monkeypatch.setattr(e, 'run_evaluation', fake_run)
+    assert json.loads(call('/api/start', {'bot': 'frodobot_x', 'mission': 'mission-1', 'checkpoint': '2', 'track': 'open'})[1])['ok']
+
+    def answer_when(kind, value, side=None):
+        assert wait_until(lambda: (state(call)['pending'] or {}).get('kind') == kind, timeout=5), kind
+        current = state(call)
+        assert current['pending']['side'] == side and current['session_track'] == 'open'
+        call('/api/answer', {'value': value})
+        return current
+
+    answer_when('instruction', 'Drive to checkpoint 2 and stop there.')
+    answer_when('scene', 'Wuhan plaza')
+    answer_when('restore', '', 'A')
+    current = answer_when('score', '4', 'A')
+    a = current['comparison']['sides']['A']
+    assert a['model'] == 'claude-opus-5-5' and a['provider'] == 'Anthropic' and a['outcome'] == 'policy stopped'
+    assert a['start'] == [30.4824371, 114.3026428] and a['end'] == [30.4826171, 114.3026428] and len(a['path']) == 3
+    assert 19 < a['driven_m'] < 21 and 8 < a['goal_m'] < 8.5 and a['seconds'] > 0  # 7.3 m north, 3.7 m west
+    answer_when('difficulty', '3')
+    answer_when('restore', '', 'B')
+    current = answer_when('score', '2', 'B')
+    b = current['comparison']['sides']['B']
+    assert b['model'] == 'gpt-6.2-astra' and b['outcome'] == 'time limit' and len(b['path']) == 2
+    current = answer_when('preference', 'A')
+    comparison = current['comparison']
+    assert comparison['sides']['A']['score'] == 4 and comparison['sides']['B']['score'] == 2
+    assert comparison['instruction'] == 'Drive to checkpoint 2 and stop there.' and comparison['scene'] == 'Wuhan plaza'
+    assert comparison['difficulty'] == 3 and comparison['assignment'] == 'ev_1' and comparison['destination'] == goal
+    answer_when('feedback', 'A stopped at the edge of the radius.')
+    current = answer_when('continue', 'n')
+    comparison = current['comparison']
+    assert comparison['preference'] == 'A' and comparison['feedback'] == 'A stopped at the edge of the radius.'
+    assert comparison['submitted'] and comparison['upload'] == '3/7'
+    assert wait_until(lambda: state(call)['phase'] == 'finished')
+
+
+def test_a_fine_tune_session_has_no_comparison(page, monkeypatch):
+    operator, call = page
+    monkeypatch.setattr(operator, 'router_ok', lambda: True)
+    monkeypatch.setattr(e, 'run_evaluation', lambda cfg, **kwargs: e.ask('trial navigation score (0-4): ', options=[('4', '4')]))
+    call('/api/start', {'bot': 'frodobot_x', 'track': 'fine-tuning'})
+    assert wait_until(lambda: state(call)['pending'] is not None)
+    current = state(call)
+    assert current['session_track'] == 'fine-tuning' and current['comparison'] is None
+    assert current['pending']['kind'] == 'score' and current['pending']['side'] == 'trial'
+    call('/api/answer', {'value': '4'})
+    assert wait_until(lambda: state(call)['phase'] == 'finished')
