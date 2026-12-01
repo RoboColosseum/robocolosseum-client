@@ -44,7 +44,9 @@ class FakeRover:
             return None
         now = time.monotonic()
         self.reads.append((camera, now))
-        pixels = np.zeros((288, 512, 3), dtype=np.uint8)
+        # the view follows the rover: it changes when the rover moves and stays the same when it does not
+        shade = int(round(self.state['latitude'] * 1e6 * 40)) % 200
+        pixels = np.full((288, 512, 3), shade, dtype=np.uint8)
         return pixels, now
 
     def telemetry(self):
@@ -114,9 +116,10 @@ def test_tool_schemas_are_strict_on_both_providers():
 
 
 def test_validate_checks_ranges_note_and_camera():
-    assert base.validate('drive', {'forward': 0.3, 'turn': -0.6, 'seconds': 2, 'note': ' ok '}) == {
-        'forward': 0.3, 'turn': -0.6, 'seconds': 2.0, 'note': 'ok'}
-    for bad in ({'forward': 0.5}, {'turn': 0.9}, {'seconds': 5}, {'seconds': 0.05}, {'forward': True}, {'note': ' '}):
+    assert base.validate('drive', {'forward': 0.6, 'turn': -0.6, 'seconds': 3, 'note': ' ok '}) == {
+        'forward': 0.6, 'turn': -0.6, 'seconds': 3.0, 'note': 'ok'}
+    for bad in ({'forward': 0.7}, {'forward': -0.4}, {'turn': 0.9}, {'seconds': 5}, {'seconds': 0.05}, {'forward': True},
+                {'note': ' '}):
         with pytest.raises(ValueError):
             base.validate('drive', {'forward': 0.1, 'turn': 0.0, 'seconds': 1.0, 'note': 'n', **bad})
     assert base.validate('look', {'camera': 'rear', 'wait_seconds': 0, 'note': 'n'})['camera'] == 'rear'
@@ -618,8 +621,10 @@ class StuckRover(FakeRover):
 def test_the_model_is_told_when_its_moves_go_nowhere():
     harness = Scripted([drive(), drive(), drive(), finish()])
     run(harness, StuckRover())
-    assert 'may be stuck or slipping' in harness.requests[3]['text']
-    assert 'may be stuck' not in harness.requests[2]['text']
+    assert 'camera view barely changed in your last 3 moves' in harness.requests[3]['text']
+    assert 'probably stuck or slipping' in harness.requests[3]['text']
+    assert 'stuck or slipping' not in harness.requests[2]['text']
+    assert 'the camera view barely changed (the rover probably did not move)' in harness.requests[1]['text']
 
 
 def test_the_page_runs_several_instructions_with_its_own_limits(page, monkeypatch):
@@ -669,4 +674,29 @@ def test_the_model_gets_every_earlier_move_and_totals_since_the_start():
     assert '4. drive forward +0.00, turn +0.60 for 0.2 s. You noted: "Rotate."' in text
     assert 'Totals since the start: 14 drives; 2.4 s forward, 0.2 s in reverse, 1 rotations in place' in text
     assert 'the compass now differs from the start by' in text and '(approximate)' in text
-    assert 'GPS moved about' in text and '(approximate; compare the pictures)' in text
+    assert 'GPS moved about' in text and '(GPS and compass approximate)' in text
+    assert 'the camera view changed a lot' in text  # forward moves change the (simulated) view
+
+
+class LaggyRover(FakeRover):
+    """The video arrives late: for 0.8 s after a stop the frames still show the rover moving."""
+
+    def __init__(self):
+        super().__init__()
+        self.moving_until = 0.0
+
+    def halt(self):
+        self.moving_until = time.monotonic() + 0.8
+        return super().halt()
+
+    def frame(self, camera):
+        now = time.monotonic()
+        shade = int(now * 50) % 200 if now < self.moving_until else 100
+        return np.full((288, 512, 3), shade, dtype=np.uint8), now
+
+
+def test_after_a_move_the_picture_waits_for_the_view_to_go_still():
+    harness = Scripted([drive(seconds=0.2), finish()])
+    job = run(harness, LaggyRover())
+    assert job.outcome == 'done' and job.still_after_s >= 0.8
+    assert job.still_after_s < base.STILL_MAX_S

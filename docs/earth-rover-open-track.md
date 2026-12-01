@@ -108,9 +108,9 @@ To add a model of a provider that already has an adapter, add one `ModelSpec` to
 Install the SDKs with `pip install -e '.[ai-drivers]'`, fill the key, and restart the page (it reads `.env` at start). Gemini needs Python 3.11+ (google-genai 3 does not install on 3.10).
 
 Both share one stop-and-look loop (`rover_harness/base.py`):
-- **When it sends a picture.** Every step, once the rover has stopped and settled (0.5 s), it waits for a front-camera frame received after that moment, so the model never sees a picture from before its last move. The rear camera goes in only after the model asks for it.
+- **When it sends a picture.** The video reaches the client 1 to 3 s late. After a move, the front picture is taken once the camera view is still: two distinct frames 0.2 s apart look the same, or after 4 s at most. The model never sees the rover still moving. Each move's effect is reported as how much the view changed (barely, a little or a lot), next to the approximate GPS and compass. Three forward moves that barely change the view trigger a stuck-or-slipping warning. The rear camera goes in only after the model asks for it.
 - **The tools.** The model answers each step with exactly one tool call:
-  - `drive(forward, turn, seconds, note)`: forward -0.2 to 0.3, turn -0.6 to 0.6 (positive = left), 0.2 to 2 s.
+  - `drive(forward, turn, seconds, note)`: forward -0.3 to 0.6, turn -0.6 to 0.6 (positive = left), 0.2 to 3 s. The prompt asks for a careful driver's speeds: faster and longer on open ground, uphill or on grass (where slow wheels slip), slow and short near anything.
   - `look(camera, wait_seconds, note)`: stay still; front, rear or both cameras next step; wait up to 5 s.
   - `done(note)` and `give_up(note)`: end the run.
 

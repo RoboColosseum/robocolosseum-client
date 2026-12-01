@@ -27,13 +27,22 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
+import numpy as np
+
 FRONT, REAR = 'front_image', 'rear_image'
 CAMERA_NAMES = {FRONT: 'front', REAR: 'rear'}
 
-# The Policy Server rover agent's defaults: slow, short moves on public pavements.
-LIMITS = {'max_forward': 0.3, 'max_reverse': 0.2, 'max_turn': 0.6, 'min_seconds': 0.2, 'max_seconds': 2.0}
+# Room to drive like a careful driver: slow and short near anything, faster and longer on open ground or slopes.
+LIMITS = {'max_forward': 0.6, 'max_reverse': 0.3, 'max_turn': 0.6, 'min_seconds': 0.2, 'max_seconds': 3.0}
 SEND_HZ = 10  # the rover expects the held command again at 10 Hz, like the SDK dashboard
 SETTLE_S = 0.5  # after the confirmed stop, before the next picture
+# The video reaches us 1-3 s late, so a frame received just after the stop can still show the rover moving. After a
+# move the next picture waits until two distinct frames at least STILL_GAP_S apart look the same (or STILL_MAX_S).
+STILL_GAP_S = 0.2
+STILL_DIFF = 3.0  # mean absolute difference (0-255) of two small grey views: the camera view is still
+STILL_MAX_S = 4.0
+VIEW_SIZE = (64, 36)
+VIEW_BARELY, VIEW_LITTLE = 4.0, 12.0  # how much a move changed the view: barely / a little / a lot
 FRAME_WAIT_S = 3.0  # how long to wait for a frame received after the stop
 STALE_FRAME_S = 2.0
 MAX_LOOK_WAIT_S = 5.0
@@ -45,7 +54,7 @@ IMAGE_LONG_EDGE = 1024
 JPEG_QUALITY = 80
 PAGE_SILENT_S = 6.0  # the run stops when the operator page stops polling
 MAX_STAGES = 10  # instructions per run, done in order
-STALL_STEPS, STALL_M = 3, 0.5  # this many forward moves covering less than this by GPS: tell the model it is stuck
+STALL_STEPS, STALL_M = 3, 0.5  # this many forward moves that barely change the view (or cover < STALL_M by GPS)
 RETURN_WORDS = re.compile(r'\b(start|starting|back|return|origin|came from)\b', re.I)
 
 ROVER_NOTES = (
@@ -62,7 +71,9 @@ How each step works:
 - You get the operator's instruction, the rover's GPS and compass, where the rover started, what your recent steps did, and a fresh picture from the front camera, taken after the rover stopped. You also get the rear camera when you asked for it with `look`, and a picture of the starting position when the instruction needs it.
 - The instruction can have several stages, done in order. Work only on the current stage.
 - Reply with exactly one tool call. The rover is still while you decide, and you see the result in the next step.
-- `drive` moves the rover for {min_seconds:g} to {max_seconds:g} s and then stops it. `forward` is the speed, from -{max_reverse:g} (reverse) to {max_forward:g}. `turn` is the turning rate, from -{max_turn:g} to {max_turn:g}: positive turns left, negative turns right. Use forward 0 with a turn to rotate in place. As a rough guide, forward {max_forward:g} for {max_seconds:g} s covers well under a metre, and turn {max_turn:g} for 1 s rotates about 30 to 60 degrees; the ground changes this, so compare each picture with the previous step to see what a move actually did.
+- `drive` moves the rover for {min_seconds:g} to {max_seconds:g} s and then stops it. `forward` is the speed, from -{max_reverse:g} (reverse) to {max_forward:g}. `turn` is the turning rate, from -{max_turn:g} to {max_turn:g}: positive turns left, negative turns right. Use forward 0 with a turn to rotate in place, or forward with a turn to steer while driving, like a car. The ground changes how far a move goes, so check what each move actually did before the next one: each step says how much the camera view changed.
+- Drive like a careful driver: when the way ahead is clear and open, use longer, faster moves (forward 0.4 to {max_forward:g}, 2 to {max_seconds:g} s). Uphill, on grass or loose ground, use more speed: at low speed the wheels slip. Near obstacles, edges or people, slow down and use short moves.
+- Pictures are taken once the rover has stopped and the camera view is still.
 - `look` keeps the rover still and gets a new picture in the next step: the front camera, the rear camera, or both. Use it to check behind you before reversing, to look again after waiting for someone to pass (wait_seconds), or when the last picture was unclear.
 - Call `done` when the current stage is complete, judged from the picture. With more stages, the run then continues with the next one; after the last stage, `done` ends the run. Call `give_up` only if the rover is stuck or the instruction cannot be followed safely; it ends the run with the instruction not completed.
 - If a few moves in a row barely move the rover, it is stuck or slipping: try another way (rotate, reverse, go around) instead of repeating the same move.
@@ -205,6 +216,16 @@ def bearing_deg(a, b):
     return math.degrees(math.atan2(x, y)) % 360
 
 
+def view_of(pixels):
+    """A small grey copy of a picture, to tell whether the view moved."""
+    from PIL import Image
+    return np.asarray(Image.fromarray(pixels).convert('L').resize(VIEW_SIZE, Image.BILINEAR), dtype=np.float32)
+
+
+def view_change(a, b):
+    return float(np.mean(np.abs(a - b)))
+
+
 def instruction_list(instructions):
     """One instruction or several, stripped, in order; empty ones dropped."""
     if isinstance(instructions, str):
@@ -336,6 +357,9 @@ class HarnessRun(threading.Thread):
                             '\n'.join(f'{i}. {text}' for i, text in enumerate(self.instructions, 1)))
         self.start_telemetry = None  # where the rover was before its first move
         self.start_picture = None
+        self.view_now = None  # small grey copy of the last front picture
+        self.view_before_move = None
+        self.still_after_s = None  # how long the view took to go still after the last move
         self.alive = alive
         self.limits = dict(limits)
         self.clock = clock
@@ -436,8 +460,11 @@ class HarnessRun(threading.Thread):
             if self.clock() - self.started >= self.max_run_s:
                 return self._finish('limit', f'Reached the {self.max_run_s:.0f} s limit without done.')
             self.step += 1
-            self._set('looking', 'Waiting for a fresh picture')
-            pictures = self._capture(cameras)
+            moved = bool(self.history) and self.history[-1]['tool'] == 'drive'
+            self._set('looking', 'Waiting for the camera view to go still' if moved else 'Waiting for a fresh picture')
+            pictures = self._capture(cameras, settle=moved)
+            if moved and self.view_before_move is not None and self.view_now is not None:
+                self.history[-1]['view_change'] = round(view_change(self.view_before_move, self.view_now), 1)
             before = self.rover.telemetry()
             if self.start_telemetry is None:  # the starting position: before the first move
                 self.start_telemetry = before or {}
@@ -466,6 +493,7 @@ class HarnessRun(threading.Thread):
                 self.history.append({'step': self.step, 'tool': tool, **arguments})
                 continue
             cameras = (FRONT,)
+            self.view_before_move = self.view_now
             self._set('driving', f"forward {arguments['forward']:+.2f}, turn {arguments['turn']:+.2f}, "
                                  f"{arguments['seconds']:.1f} s")
             self._drive(arguments['forward'], arguments['turn'], arguments['seconds'])
@@ -508,13 +536,40 @@ class HarnessRun(threading.Thread):
             text = f'{names[outcome]}: {note}' + (f' ({done} of {len(self.stages)} stages done)' if len(self.stages) > 1 else '')
         self._event('end', text)
 
-    def _capture(self, cameras):
-        """Pictures for this step: frames received after the rover stopped (and settled), waiting up to frame_wait_s."""
+    def _still_front(self):
+        """After a move: the first front frame whose view matches a distinct frame STILL_GAP_S earlier, so the
+        picture shows where the rover ended up (the video lags), or the latest frame after STILL_MAX_S."""
+        deadline = self.stopped_at + max(STILL_MAX_S, self.frame_wait_s)
+        frame, previous = None, None  # previous: (view, received time) of the last distinct frame compared
+        while True:
+            self._check()
+            latest = self.rover.frame(FRONT)
+            if latest is not None and latest[1] > self.stopped_at:
+                frame = latest
+                if previous is None:
+                    previous = (view_of(latest[0]), latest[1])
+                elif latest[1] - previous[1] >= STILL_GAP_S:
+                    current = view_of(latest[0])
+                    if view_change(previous[0], current) < STILL_DIFF:
+                        break
+                    previous = (current, latest[1])
+            if self.clock() >= deadline:
+                break
+            self.stop_event.wait(0.05)
+        self.still_after_s = round(self.clock() - self.stopped_at, 1)
+        return frame
+
+    def _capture(self, cameras, settle=False):
+        """Pictures for this step: frames received after the rover stopped. After a move the front picture also
+        waits for the camera view to go still."""
         pictures = []
         for camera in cameras:
             deadline = self.clock() + self.frame_wait_s
             frame = None
-            while True:
+            while camera == FRONT and settle:
+                frame = self._still_front()
+                break
+            while not (camera == FRONT and settle):
                 self._check()
                 frame = self.rover.frame(camera)
                 if frame is not None and frame[1] > self.stopped_at:
@@ -528,6 +583,8 @@ class HarnessRun(threading.Thread):
                 self._event('info', 'The rear camera has no picture; sending the front one only.')
                 continue
             age = max(0.0, self.clock() - frame[1])
+            if camera == FRONT:
+                self.view_now = view_of(frame[0])
             pictures.append(Picture(camera, jpeg(frame[0]), age))
         front = next((p for p in pictures if p.camera == FRONT), None)
         if front is not None:
@@ -629,8 +686,16 @@ class HarnessRun(threading.Thread):
 
     def _stall_line(self):
         recent = self.history[-STALL_STEPS:]
-        if (len(recent) < STALL_STEPS or any(item['tool'] != 'drive' or abs(item.get('forward', 0)) < 0.05
-                                              or 'moved_m' not in item for item in recent)):
+        if len(recent) < STALL_STEPS or any(item['tool'] != 'drive' or abs(item.get('forward', 0)) < 0.05
+                                            for item in recent):
+            return None
+        if all('view_change' in item for item in recent):
+            if max(item['view_change'] for item in recent) >= VIEW_BARELY:
+                return None
+            return (f'Warning: the camera view barely changed in your last {STALL_STEPS} moves although you drove: the '
+                    'rover is probably stuck or slipping. Try another way: more speed, a different angle, reverse, or '
+                    'go around, instead of repeating the move.')
+        if any('moved_m' not in item for item in recent):
             return None
         moved = sum(item['moved_m'] for item in recent)
         if moved >= STALL_M:
@@ -704,12 +769,17 @@ class HarnessRun(threading.Thread):
         note = f' You noted: "{item["note"]}"' if item.get('note') else ''
         if item['tool'] == 'drive':
             effect = []
+            if 'view_change' in item:
+                change = item['view_change']
+                effect.append('the camera view barely changed (the rover probably did not move)' if change < VIEW_BARELY
+                              else 'the camera view changed a little' if change < VIEW_LITTLE
+                              else 'the camera view changed a lot')
             if 'moved_m' in item:
                 effect.append(f"GPS moved about {item['moved_m']:g} m")
             if 'turned_deg' in item:
                 effect.append(f"compass changed {item['turned_deg']:+d}°")
-            result = ('; '.join(effect) + ' (approximate; compare the pictures)' if effect
-                      else 'no GPS or compass change measured; compare the pictures') + '.'
+            result = ('; '.join(effect) + ' (GPS and compass approximate)' if effect
+                      else 'no change measured; compare the pictures') + '.'
             return (f"{item['step']}. drive forward {item['forward']:+.2f}, turn {item['turn']:+.2f} for "
                     f"{item['seconds']:.1f} s.{note} Result: {result}")
         if item['tool'] == 'look':
