@@ -39,7 +39,7 @@ STALE_FRAME_S = 2.0
 MAX_LOOK_WAIT_S = 5.0
 MAX_STEPS = 60
 MAX_RUN_S = 600.0
-HISTORY_STEPS = 12  # recent steps described in each request
+HISTORY_STEPS = 12  # recent steps described in full (note and effect) in each request; older ones in one line each
 MAX_ATTEMPTS = 3  # replies without a valid tool call before the run stops
 IMAGE_LONG_EDGE = 1024
 JPEG_QUALITY = 80
@@ -66,6 +66,12 @@ How each step works:
 - `look` keeps the rover still and gets a new picture in the next step: the front camera, the rear camera, or both. Use it to check behind you before reversing, to look again after waiting for someone to pass (wait_seconds), or when the last picture was unclear.
 - Call `done` when the current stage is complete, judged from the picture. With more stages, the run then continues with the next one; after the last stage, `done` ends the run. Call `give_up` only if the rover is stuck or the instruction cannot be followed safely; it ends the run with the instruction not completed.
 - If a few moves in a row barely move the rover, it is stuck or slipping: try another way (rotate, reverse, go around) instead of repeating the same move.
+- Each step lists every move you have made since the start (the recent ones with your notes and what they did) and totals since the start. Use them to know where you are and to retrace your path, for example to return to where you started.
+
+GPS and compass are approximate:
+- GPS readings can be off by several metres and can jump between readings even when the rover is still; the compass can be off by tens of degrees.
+- Treat the GPS position, the metres a move covered by GPS, the distance and bearing to the start, and compass changes as rough, complementary hints. Never decide from GPS alone that you have arrived, that a move worked, or that it failed.
+- The pictures are your main source: judge where you are, what a move did and when a stage is complete from what you see, and use your list of earlier moves to know where you came from.
 - Every tool takes a short `note`: what you see and why you chose this step. The operator reads it live.
 
 Safety comes first:
@@ -181,10 +187,10 @@ def describe_rover(telemetry):
         return 'No telemetry from the rover yet.'
     parts = []
     fix = gps_fix(telemetry)
-    parts.append(f'GPS {fix[0]:.6f}, {fix[1]:.6f}' if fix else 'GPS has no fix')
+    parts.append(f'GPS {fix[0]:.6f}, {fix[1]:.6f} (approximate)' if fix else 'GPS has no fix')
     heading = telemetry.get('heading_deg')
     if isinstance(heading, (int, float)) and math.isfinite(heading):
-        parts.append(f'compass heading {heading:.0f}° (clockwise from north)')
+        parts.append(f'compass heading {heading:.0f}° clockwise from north (approximate)')
     battery = telemetry.get('battery')
     if isinstance(battery, (int, float)) and math.isfinite(battery):
         parts.append(f'battery {battery:.0f}%')
@@ -610,15 +616,16 @@ class HarnessRun(threading.Thread):
         if self.start_telemetry is None or self.step == 1:
             return None
         if not start or not now:
-            return 'Starting position: GPS has no fix, so use the picture of the starting position.'
+            return 'Starting position: GPS has no fix, so use your earlier moves and the picture of the starting position.'
         distance = metres(now, start)
-        text = f'Starting position: GPS {start[0]:.6f}, {start[1]:.6f}; you are about {distance:.1f} m from it'
+        text = (f'Starting position (GPS, approximate: can be off by several metres): {start[0]:.6f}, {start[1]:.6f}; '
+                f'by GPS you are about {distance:.1f} m from it')
         heading = (telemetry or {}).get('heading_deg')
         if distance >= 1.0 and isinstance(heading, (int, float)) and math.isfinite(heading):
             relative = (bearing_deg(now, start) - heading + 540) % 360 - 180
             side = 'straight ahead' if abs(relative) < 10 else f'{abs(relative):.0f}° to your {"right" if relative > 0 else "left"}'
             text += f', at compass bearing {bearing_deg(now, start):.0f}°, {side}'
-        return text + '. GPS can be off by a few metres: trust the pictures for the last metres.'
+        return text + '. Use this only as a hint next to the pictures and your earlier moves.'
 
     def _stall_line(self):
         recent = self.history[-STALL_STEPS:]
@@ -628,8 +635,9 @@ class HarnessRun(threading.Thread):
         moved = sum(item['moved_m'] for item in recent)
         if moved >= STALL_M:
             return None
-        return (f'Warning: your last {STALL_STEPS} moves covered only {moved:.1f} m by GPS although you drove: the rover '
-                'may be stuck or slipping. Try another way (rotate, reverse, go around) instead of repeating the move.')
+        return (f'Warning: your last {STALL_STEPS} moves covered only {moved:.1f} m by GPS (approximate) although you drove: '
+                'the rover may be stuck or slipping. Check the pictures; if they barely changed, try another way (rotate, '
+                'reverse, go around) instead of repeating the move.')
 
     def step_text(self, telemetry, pictures, feedback=''):
         elapsed = self.clock() - self.started
@@ -639,10 +647,14 @@ class HarnessRun(threading.Thread):
         start = self._start_line(telemetry)
         if start:
             lines.append(start)
-        recent = self.history[-HISTORY_STEPS:]
+        older, recent = self.history[:-HISTORY_STEPS], self.history[-HISTORY_STEPS:]
+        if older:
+            lines += ['', f'Your earlier moves since the start ({len(older)}, oldest first, one line each):']
+            lines += [self._compact_line(item) for item in older]
         if recent:
-            lines += ['', 'Your recent steps (oldest first):']
+            lines += ['', 'Your most recent steps (oldest first), with your notes and what each move did:']
             lines += [self._history_line(item) for item in recent]
+            lines.append(self._totals_line(telemetry))
         else:
             lines += ['', 'This is the first step: the rover has not moved yet.']
         stall = self._stall_line()
@@ -661,6 +673,33 @@ class HarnessRun(threading.Thread):
         return '\n'.join(lines)
 
     @staticmethod
+    def _compact_line(item):
+        if item['tool'] == 'drive':
+            return f"{item['step']}. drive forward {item['forward']:+.2f}, turn {item['turn']:+.2f}, {item['seconds']:.1f} s"
+        if item['tool'] == 'look':
+            return f"{item['step']}. look {item['camera']}"
+        if item['tool'] == 'done' and 'stage' in item:
+            return f"{item['step']}. done with stage {item['stage']}"
+        return f"{item['step']}. {item['tool']}"
+
+    def _totals_line(self, telemetry):
+        """Everything driven since the start, so the model can tell how far and which way it has come."""
+        drives = [item for item in self.history if item['tool'] == 'drive']
+        forward = sum(item['seconds'] for item in drives if item['forward'] > 0.05)
+        reverse = sum(item['seconds'] for item in drives if item['forward'] < -0.05)
+        rotate = [item for item in drives if abs(item['forward']) <= 0.05 and abs(item['turn']) > 0.05]
+        left = sum(item['seconds'] for item in drives if item['turn'] > 0.05)
+        right = sum(item['seconds'] for item in drives if item['turn'] < -0.05)
+        text = (f'Totals since the start: {len(drives)} drives; {forward:.1f} s forward, {reverse:.1f} s in reverse, '
+                f'{len(rotate)} rotations in place; turning left for {left:.1f} s and right for {right:.1f} s')
+        try:
+            change = (float(telemetry['heading_deg']) - float(self.start_telemetry['heading_deg']) + 180) % 360 - 180
+            text += f'; the compass now differs from the start by {change:+.0f}° (approximate)'
+        except (KeyError, TypeError, ValueError):
+            pass
+        return text + '.'
+
+    @staticmethod
     def _history_line(item):
         note = f' You noted: "{item["note"]}"' if item.get('note') else ''
         if item['tool'] == 'drive':
@@ -669,7 +708,8 @@ class HarnessRun(threading.Thread):
                 effect.append(f"GPS moved about {item['moved_m']:g} m")
             if 'turned_deg' in item:
                 effect.append(f"compass changed {item['turned_deg']:+d}°")
-            result = ('; '.join(effect) or 'no GPS or compass change measured; compare the pictures') + '.'
+            result = ('; '.join(effect) + ' (approximate; compare the pictures)' if effect
+                      else 'no GPS or compass change measured; compare the pictures') + '.'
             return (f"{item['step']}. drive forward {item['forward']:+.2f}, turn {item['turn']:+.2f} for "
                     f"{item['seconds']:.1f} s.{note} Result: {result}")
         if item['tool'] == 'look':

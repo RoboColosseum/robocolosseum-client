@@ -116,6 +116,13 @@ Both share one stop-and-look loop (`rover_harness/base.py`):
 
   A call outside those ranges is sent back to the model to fix. Three replies in a row without a valid call stop the run.
 - **How it moves the rover.** A `drive` is streamed at 10 Hz through the page's drive thread, the same one the d-pad uses, then a confirmed stop. The d-pad and **Start Open session** are disabled while a model drives.
+- **GPS is a hint, not a fact.** The system prompt tells every model that GPS can be off by several metres and jump while the rover is still, and that the compass can be off by tens of degrees. GPS position, metres moved, distance and bearing to the start, and compass changes are all labelled approximate. The pictures come first, then the list of earlier moves.
+- **Every earlier move.** Each step lists:
+  - all moves since the start, one compact line each;
+  - the last 12 moves with the model's note and what each move did;
+  - totals since the start: seconds forward and in reverse, rotations, turning time, and the compass change.
+
+  This lets the model retrace its path.
 - **Each request stands alone.** It holds the instruction, the rover's GPS, compass and battery, the last 12 steps (each with the model's note and what it did: GPS metres, compass degrees), and the picture(s).
 - **What stops it.**
   - **STOP** or Space; Disconnect.

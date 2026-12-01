@@ -585,7 +585,7 @@ def test_two_instructions_succeed_only_after_both_are_done():
     assert '2. Return to your starting position. <- CURRENT STAGE' in after_stage_1
     assert 'this is the last stage' in after_stage_1
     # after the first stage the model also gets where it started: GPS distance and the starting picture
-    assert 'Starting position: GPS' in after_stage_1 and 'm from it' in after_stage_1
+    assert 'Starting position (GPS, approximate' in after_stage_1 and 'm from it' in after_stage_1
     labels = [p.label for p in harness.requests[2]['pictures']]
     assert labels[0] == 'front camera' and labels[-1].startswith('starting position')
     assert job.snapshot()['success'] and any(e['kind'] == 'stage' for e in job.log)
@@ -647,3 +647,26 @@ def test_the_page_runs_several_instructions_with_its_own_limits(page, monkeypatc
     record = json.loads(Path(h['ride']['record']).read_text())
     assert record['success'] and [s['status'] for s in record['stages']] == ['done', 'done']
     assert record['prompt'] == '1. Drive to the tree.\n2. Come back.'
+
+
+def test_every_model_is_told_gps_is_only_a_hint():
+    for spec in MODELS:
+        prompt = make_harness(spec).system_prompt()
+        assert 'GPS and compass are approximate' in prompt and 'Never decide from GPS alone' in prompt
+        assert 'The pictures are your main source' in prompt
+
+
+def test_the_model_gets_every_earlier_move_and_totals_since_the_start():
+    moves = [drive(forward=0.3, turn=0.0, seconds=0.2, note=f'Move {n}.') for n in range(14)]
+    moves[3] = drive(forward=0.0, turn=0.6, seconds=0.2, note='Rotate.')
+    moves[5] = drive(forward=-0.2, turn=0.0, seconds=0.2, note='Back up.')
+    harness = Scripted(moves + [finish()])
+    run(harness, FakeRover())
+    text = harness.requests[14]['text']  # step 15: 14 moves behind it
+    assert 'Your earlier moves since the start (2, oldest first, one line each):' in text
+    assert '1. drive forward +0.30, turn +0.00, 0.2 s' in text and '2. drive forward +0.30, turn +0.00, 0.2 s' in text
+    assert 'Your most recent steps (oldest first), with your notes and what each move did:' in text
+    assert '4. drive forward +0.00, turn +0.60 for 0.2 s. You noted: "Rotate."' in text
+    assert 'Totals since the start: 14 drives; 2.4 s forward, 0.2 s in reverse, 1 rotations in place' in text
+    assert 'the compass now differs from the start by' in text and '(approximate)' in text
+    assert 'GPS moved about' in text and '(approximate; compare the pictures)' in text
