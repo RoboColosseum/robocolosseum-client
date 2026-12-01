@@ -38,6 +38,7 @@ import httpx
 from . import evaluation
 from .navigation import FRONT_CAMERA, ROVER_TYPE
 from .rover_harness import MODELS, HarnessRun, find, make_harness
+from .rover_harness.base import MAX_RUN_S, MAX_STAGES, MAX_STEPS, instruction_list
 from .rover_harness.base import PAGE_SILENT_S
 from .robot_config import RobotClientConfig
 from .robots.earth_rover import make_link, use_shared_link
@@ -77,6 +78,10 @@ PROVIDERS = {'api.openai.com': 'OpenAI', 'api.anthropic.com': 'Anthropic', 'api.
              'generativelanguage.googleapis.com': 'Google'}
 PATH_SAMPLE_S = 0.5
 MODEL_CHECK_TTL_S = 600.0  # how often the page re-checks each model's API key and ID
+RUN_STEPS = (5, 200)  # the operator's choice of step limit per AI drive
+RUN_MINUTES = (1, 60)  # and of time limit
+MAX_INSTRUCTION_CHARS = 1000
+PROMPT_FIELD_CHARS = 2000  # frodobots_web's robocolosseum_prompt limit
 PATH_MIN_STEP_M = 0.3
 
 
@@ -663,13 +668,20 @@ class Operator:
             raise RuntimeError(f'{self.bot} has no SDK-enabled mission to ride on; create one in the FrodoBots admin')
         return missions[0]['slug']
 
-    def start_harness(self, model_id, instruction):
+    def start_harness(self, model_id, instructions, max_steps=None, max_minutes=None):
         """The Open page's Start: open a ride on the FrodoBots API (start_ride), let the chosen model
-        (rover_harness.MODELS) drive it, and end the ride (end_ride) when the model stops, a limit, or STOP."""
+        (rover_harness.MODELS) drive it through the instructions in order, and end the ride (end_ride) when the
+        model is done with the last one, gives up, a limit is reached, or STOP. Success means every instruction."""
         spec = find(model_id, MODELS)
-        instruction = instruction.strip()
-        if not instruction:
+        instructions = instruction_list(instructions)
+        if not instructions:
             raise ValueError('Write the instruction first')
+        if len(instructions) > MAX_STAGES:
+            raise ValueError(f'At most {MAX_STAGES} instructions per run')
+        if any(len(text) > MAX_INSTRUCTION_CHARS for text in instructions):
+            raise ValueError(f'Each instruction can have at most {MAX_INSTRUCTION_CHARS} characters')
+        steps = self._limit(max_steps, MAX_STEPS, RUN_STEPS, 'steps')
+        minutes = self._limit(max_minutes, MAX_RUN_S / 60, RUN_MINUTES, 'minutes')
         if not spec.key_set():
             raise RuntimeError(f'{spec.env_key} is empty: add it to the client .env and restart the page')
         if self.harness_running():
@@ -681,24 +693,41 @@ class Operator:
         self.ride_cancel.clear()
         self.ride_cancel_reason = ''
         self.harness_run = None
+        prompt = instructions[0] if len(instructions) == 1 else '\n'.join(
+            f'{i}. {text}' for i, text in enumerate(instructions, 1))
         with self.lock:
             self.ride = {'phase': 'starting', 'detail': 'Finding the mission to ride on', 'model': spec.id,
-                         'label': spec.label, 'instruction': instruction, 'mission': None, 'error': '',
-                         'started': time.time()}
-        self.ride_thread = threading.Thread(target=self._ride_worker, args=(link, spec, instruction),
+                         'label': spec.label, 'instruction': prompt, 'instructions': instructions, 'mission': None,
+                         'error': '', 'started': time.time(), 'max_steps': steps, 'max_minutes': minutes}
+        self.event(f'AI drive: {spec.label} — {len(instructions)} instruction(s): "{instructions[0][:80]}"')
+        self.ride_thread = threading.Thread(target=self._ride_worker, args=(link, spec, instructions, steps, minutes),
                                             name='colosseum-ai-ride', daemon=True)
         self.ride_thread.start()
-        self.event(f'AI drive: {spec.label} — "{instruction[:80]}"')
         return dict(self.ride)
 
-    def _ride_worker(self, link, spec, instruction):
+    @staticmethod
+    def _limit(value, default, bounds, name):
+        if value in (None, ''):
+            return default
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = math.nan
+        low, high = bounds
+        if not math.isfinite(number) or not low <= number <= high:
+            raise ValueError(f'Max {name} must be between {low} and {high}')
+        return int(number) if name == 'steps' else number
+
+    def _ride_worker(self, link, spec, instructions, max_steps=MAX_STEPS, max_minutes=MAX_RUN_S / 60):
         """start_ride with the RoboColosseum fields (a prompt ride, no mission), the model's run, then end_ride.
 
         A backend that still needs a mission answers "Mission not found": the ride is then opened on a mission,
         still carrying the fields. The FrodoBots recording covers exactly start_ride to end_ride."""
         error = ''
         run_id = time.strftime('rc-%Y%m%d-%H%M%S-') + secrets.token_hex(2)
-        fields = {'model': spec.model, 'prompt': instruction, 'run_id': run_id}
+        prompt = instructions[0] if len(instructions) == 1 else '\n'.join(
+            f'{i}. {text}' for i, text in enumerate(instructions, 1))
+        fields = {'model': spec.model, 'prompt': prompt[:PROMPT_FIELD_CHARS], 'run_id': run_id}
         try:
             # A key or model that does not work must not open (and record) a ride that ends at once.
             self._ride_set('starting', f'Checking {spec.label} and {spec.env_key}', run_id=run_id)
@@ -725,7 +754,8 @@ class Operator:
             self._ride_set('starting', 'Ride open', mission=mission, ride_id=ride_id)
             self.event(f'Ride {ride_id or "?"} started' + (f' on {mission}' if mission else ' (prompt ride)') +
                        f' · run {run_id}')
-            run = HarnessRun(harness, OperatorRover(self), instruction, alive=self.page_watching)
+            run = HarnessRun(harness, OperatorRover(self), instructions, alive=self.page_watching,
+                             max_steps=max_steps, max_run_s=max_minutes * 60)
             self.harness_run = run
             if self.ride_cancel.is_set():
                 run.stop(self.ride_cancel_reason or 'Stopped before the model started')
@@ -762,11 +792,13 @@ class Operator:
             ride = dict(self.ride)
         record = {'run_id': ride.get('run_id'), 'ride_id': ride.get('ride_id'), 'bot': self.bot,
                   'mission': ride.get('mission'), 'model_id': spec.id, 'model': spec.model, 'provider': spec.provider,
-                  'prompt': ride.get('instruction'), 'started': ride.get('started'), 'ended': ride.get('ended'),
+                  'prompt': ride.get('instruction'), 'instructions': ride.get('instructions'),
+                  'started': ride.get('started'), 'ended': ride.get('ended'),
                   'phase': ride.get('phase'), 'error': ride.get('error')}
         if run is not None:
             snapshot = run.snapshot()
-            record.update({key: snapshot[key] for key in ('outcome', 'note', 'step', 'elapsed_s', 'usage')})
+            record.update({key: snapshot[key] for key in ('outcome', 'success', 'stages', 'note', 'step', 'max_steps',
+                                                          'max_run_s', 'elapsed_s', 'usage')})
             record['log'] = list(run.log)
         try:
             folder = Path(self.config.evaluation_dir) / 'ai-drives'
@@ -1069,8 +1101,9 @@ class Operator:
 TRACK_PAGES = {
     'open': {
         'title': 'Open track', 'tag': 'Evaluator-written · A/B',
-        'lede': 'Write the instruction on the spot, such as “Drive to the tree and stop next to it”, pick the model, '
-                'connect the rover and press Start: the model drives a ride one short move at a time while you watch.',
+        'lede': 'Write one or more instructions, such as “Drive to the nearest tree” then “Return to your starting '
+                'position”, pick the model, connect the rover and press Start. The model drives a ride one short move at '
+                'a time while you watch; the run is a success when it completes every instruction.',
         'start': 'Start Open session',
         'policy_placeholder': 'ws://127.0.0.1:8010',
         'policy_hint': 'Only for Router evaluations: the local Policy Server that runs the A/B models. The OpenAI '
@@ -1195,7 +1228,14 @@ textarea{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radiu
 .model-opt.sel{outline:2px solid var(--accent);outline-offset:-2px;background:var(--accent-tint)}
 .model-opt b{font:700 14px/18px var(--mono);text-transform:uppercase;color:var(--ink-hi)}.model-opt small{color:var(--muted)}
 .model-opt small.ok{color:var(--ok)}.model-opt small.err{color:var(--bad)}.model-opt .keyline{overflow-wrap:anywhere}
-#rideStatus{font-size:15px}.router-eval summary{cursor:pointer;display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}
+#rideStatus{font-size:15px}
+.instr-list{display:grid;gap:8px}.instr{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px;align-items:start}
+.instr-n{font:700 13px/34px var(--mono);color:var(--muted);min-width:18px;text-align:right}.instr textarea{min-height:48px}
+.instr .remove{padding:6px 10px;font-size:13px}.limits label{flex:0 1 140px}.limits input{width:100%}
+.stages{margin:0;padding:0;list-style:none;display:grid;gap:6px}.stages li{display:grid;grid-template-columns:26px minmax(0,1fr);gap:8px;align-items:start;font-size:14px}
+.stages .mark{font:700 13px/20px var(--mono);text-align:center;border-radius:4px;background:#e6ebe8;color:var(--muted)}
+.stages li.done .mark{background:#dfeee5;color:var(--ok)}.stages li.active .mark{background:var(--accent);color:#fff}.stages li.failed .mark{background:#f6dedb;color:var(--bad)}
+.stages small{display:block;color:var(--muted)}.router-eval summary{cursor:pointer;display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}
 .router-eval summary h2{display:inline}.router-eval[open] summary{margin-bottom:10px}.router-eval .inner{display:grid;gap:10px}
 /* AI drivers: one model at a time moves the rover (rover_harness) */
 .ai{grid-column:1/-1;border:2px solid var(--accent)}.ai p{margin:0}
@@ -1293,8 +1333,10 @@ LANDING = r"""<!doctype html>
 # and hands it to the chosen model (rover_harness); the Router's A/B evaluation sits folded at the bottom.
 OPEN_SETUP = r"""<section class="card" id="connect"><div class="head"><h2>Run a model on the rover</h2><span class="chip">Local test drive · not an evaluation</span></div>
 <ol class="flow">
-<li class="step" id="step1"><div class="step-head"><span class="num">1</span><h3>Write the instruction</h3><span class="tick"></span></div>
-<label>What should the rover do? (English)<textarea id="instruction" rows="3" placeholder="Drive to the tree on the left and stop next to it."></textarea></label>
+<li class="step" id="step1"><div class="step-head"><span class="num">1</span><h3>Write the instructions</h3><span class="tick"></span></div>
+<div class="muted">In English. The model does them in order; the run is a success only when it completes every one.</div>
+<div class="instr-list" id="instructionList"><div class="instr"><span class="instr-n">1</span><textarea id="instruction" rows="2" placeholder="Drive to the nearest tree and stop next to it."></textarea></div></div>
+<div class="row"><button type="button" id="addInstruction">+ Add instruction</button></div>
 <div class="sugg" id="instructionSugg"></div></li>
 <li class="step" id="step2"><div class="step-head"><span class="num">2</span><h3>Pick the model</h3><span class="tick"></span></div>
 <div class="models" id="models" role="radiogroup" aria-label="Model"></div></li>
@@ -1302,6 +1344,8 @@ OPEN_SETUP = r"""<section class="card" id="connect"><div class="head"><h2>Run a 
 <div class="row"><label>Bot slug<input id="bot" placeholder="uv-hoth-tau"></label><button id="connectBtn" class="primary">Connect</button><button id="disconnectBtn" hidden>Disconnect</button></div>
 <div id="status" class="muted"></div></li>
 <li class="step" id="step4"><div class="step-head"><span class="num">4</span><h3>Start</h3><span class="tick"></span></div>
+<div class="row limits"><label>Max steps<input id="maxSteps" type="number" min="5" max="200" step="1" value="60"></label>
+<label>Max minutes<input id="maxMinutes" type="number" min="1" max="60" step="1" value="10"></label></div>
 <div class="row"><button id="rideStart" class="primary big">Start</button><button id="rideStop" class="danger big" hidden>Stop and end ride</button></div>
 <div id="rideStatus" class="muted"></div></li>
 </ol>
@@ -1312,7 +1356,7 @@ AI_RUN = r"""<section class="card ai" id="aiCard" hidden><div class="head"><h2>M
 <div class="aiNow"><figure><img id="aiPicture" alt="The last picture the model got"><small>The last picture the model got</small></figure>
 <div class="aiFacts"><div class="aiHead"><b id="aiLabel"></b><span class="chip" id="aiState"></span></div>
 <div class="lead" id="aiDetail"></div><div class="figures" id="aiFigures"></div>
-<div class="muted" id="aiInstruction"></div><div><button id="aiStop" class="danger">Stop and end ride</button></div></div></div>
+<ol class="stages" id="aiStages"></ol><div><button id="aiStop" class="danger">Stop and end ride</button></div></div></div>
 <h3>Steps</h3><ol class="aiLog" id="aiLog"></ol></section>"""
 
 ROUTER_EVAL = r"""<section class="card" style="grid-column:1/-1"><details class="router-eval"><summary><h2>Router evaluation (A/B)</h2>
@@ -1485,8 +1529,12 @@ class Handler(BaseHTTPRequestHandler):
                                     instruction=str(payload.get('instruction', '')), scene=str(payload.get('scene', '')))
                 self._json({'ok': True})
             elif self.path == '/api/harness/start':
-                self._json({'ok': True, 'run': self.operator.start_harness(str(payload.get('model', '')),
-                                                                         str(payload.get('instruction', '')))})
+                instructions = payload.get('instructions')
+                if not isinstance(instructions, list):
+                    instructions = [str(payload.get('instruction', ''))]
+                self._json({'ok': True, 'run': self.operator.start_harness(
+                    str(payload.get('model', '')), [str(item) for item in instructions],
+                    payload.get('max_steps'), payload.get('max_minutes'))})
             elif self.path == '/api/harness/stop':
                 self._json({'ok': self.operator.stop_harness('Stopped by the operator')})
             elif self.path == '/api/endpoints':

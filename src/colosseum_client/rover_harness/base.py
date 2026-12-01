@@ -21,6 +21,7 @@ import io
 import json
 import math
 import os
+import re
 import threading
 import time
 from collections import deque
@@ -43,6 +44,9 @@ MAX_ATTEMPTS = 3  # replies without a valid tool call before the run stops
 IMAGE_LONG_EDGE = 1024
 JPEG_QUALITY = 80
 PAGE_SILENT_S = 6.0  # the run stops when the operator page stops polling
+MAX_STAGES = 10  # instructions per run, done in order
+STALL_STEPS, STALL_M = 3, 0.5  # this many forward moves covering less than this by GPS: tell the model it is stuck
+RETURN_WORDS = re.compile(r'\b(start|starting|back|return|origin|came from)\b', re.I)
 
 ROVER_NOTES = (
     'The Earth Rover Mini+ is a small four-wheeled outdoor robot, about 30 cm long. Its front camera sits about '
@@ -55,11 +59,13 @@ SYSTEM_PROMPT = """You are driving a small robot rover for a person who is watch
 {notes}
 
 How each step works:
-- You get the operator's instruction, the rover's GPS and compass, what your recent steps did, and a fresh picture from the front camera, taken after the rover stopped. You also get the rear camera when you asked for it with `look`.
+- You get the operator's instruction, the rover's GPS and compass, where the rover started, what your recent steps did, and a fresh picture from the front camera, taken after the rover stopped. You also get the rear camera when you asked for it with `look`, and a picture of the starting position when the instruction needs it.
+- The instruction can have several stages, done in order. Work only on the current stage.
 - Reply with exactly one tool call. The rover is still while you decide, and you see the result in the next step.
 - `drive` moves the rover for {min_seconds:g} to {max_seconds:g} s and then stops it. `forward` is the speed, from -{max_reverse:g} (reverse) to {max_forward:g}. `turn` is the turning rate, from -{max_turn:g} to {max_turn:g}: positive turns left, negative turns right. Use forward 0 with a turn to rotate in place. As a rough guide, forward {max_forward:g} for {max_seconds:g} s covers well under a metre, and turn {max_turn:g} for 1 s rotates about 30 to 60 degrees; the ground changes this, so compare each picture with the previous step to see what a move actually did.
 - `look` keeps the rover still and gets a new picture in the next step: the front camera, the rear camera, or both. Use it to check behind you before reversing, to look again after waiting for someone to pass (wait_seconds), or when the last picture was unclear.
-- Call `done` when the rover is where the instruction says, judged from the picture. Call `give_up` only if the rover is stuck or the instruction cannot be followed safely. Both end the run.
+- Call `done` when the current stage is complete, judged from the picture. With more stages, the run then continues with the next one; after the last stage, `done` ends the run. Call `give_up` only if the rover is stuck or the instruction cannot be followed safely; it ends the run with the instruction not completed.
+- If a few moves in a row barely move the rover, it is stuck or slipping: try another way (rotate, reverse, go around) instead of repeating the same move.
 - Every tool takes a short `note`: what you see and why you chose this step. The operator reads it live.
 
 Safety comes first:
@@ -99,9 +105,12 @@ def tool_specs(limits=LIMITS):
              'camera': {'type': 'string', 'enum': ['front', 'rear', 'both']},
              'wait_seconds': {'type': 'number', 'description': f'0 to {MAX_LOOK_WAIT_S:g}'},
              'note': note})},
-        {'name': 'done', 'description': 'The rover is where the instruction says. Ends the run.',
+        {'name': 'done',
+         'description': ('The current stage of the instruction is complete. With more stages the run continues with the '
+                         'next one; after the last stage it ends the run.'),
          'parameters': schema({'note': note})},
-        {'name': 'give_up', 'description': 'The rover is stuck or the instruction cannot be followed safely. Ends the run.',
+        {'name': 'give_up',
+         'description': 'The rover is stuck or the instruction cannot be followed safely. Ends the run, not completed.',
          'parameters': schema({'note': note})},
     ]
 
@@ -182,6 +191,21 @@ def describe_rover(telemetry):
     return '; '.join(parts) + '.'
 
 
+def bearing_deg(a, b):
+    """Compass bearing from (lat, lon) a to b, clockwise from north."""
+    lat1, lon1, lat2, lon2 = map(math.radians, (*a, *b))
+    x = math.sin(lon2 - lon1) * math.cos(lat2)
+    y = math.cos(lat1) * math.sin(lat2) - math.sin(lat1) * math.cos(lat2) * math.cos(lon2 - lon1)
+    return math.degrees(math.atan2(x, y)) % 360
+
+
+def instruction_list(instructions):
+    """One instruction or several, stripped, in order; empty ones dropped."""
+    if isinstance(instructions, str):
+        instructions = [instructions]
+    return [str(item).strip() for item in instructions or [] if str(item).strip()]
+
+
 def _turned(before, after):
     try:
         delta = (float(after['heading_deg']) - float(before['heading_deg']) + 180) % 360 - 180
@@ -195,10 +219,11 @@ class Picture:
     camera: str  # front_image or rear_image
     jpeg: bytes
     age_s: float  # how old the frame was when it was sent
+    title: str = ''  # set for pictures that are not this step's view, such as the starting position
 
     @property
     def label(self):
-        return f'{CAMERA_NAMES[self.camera]} camera'
+        return self.title or f'{CAMERA_NAMES[self.camera]} camera'
 
 
 @dataclass
@@ -289,12 +314,22 @@ class HarnessRun(threading.Thread):
     confirmed the stop. ``alive()`` says whether the operator page is still watching.
     """
 
-    def __init__(self, harness, rover, instruction, *, alive=lambda: True, limits=LIMITS, clock=time.monotonic,
+    def __init__(self, harness, rover, instructions, *, alive=lambda: True, limits=LIMITS, clock=time.monotonic,
                  max_steps=MAX_STEPS, max_run_s=MAX_RUN_S, settle_s=SETTLE_S, frame_wait_s=FRAME_WAIT_S):
         super().__init__(name=f'rover-harness-{harness.spec.id}', daemon=True)
         self.harness = harness
         self.rover = rover
-        self.instruction = instruction.strip()
+        self.instructions = instruction_list(instructions)
+        if not 1 <= len(self.instructions) <= MAX_STAGES:
+            raise ValueError(f'Give 1 to {MAX_STAGES} instructions')
+        # Several instructions are stages done in order; the run succeeds only when the model completes every one.
+        self.stages = [{'instruction': text, 'status': 'active' if i == 0 else 'pending', 'step': None, 't': None,
+                        'note': ''} for i, text in enumerate(self.instructions)]
+        self.stage = 0
+        self.instruction = (self.instructions[0] if len(self.instructions) == 1 else
+                            '\n'.join(f'{i}. {text}' for i, text in enumerate(self.instructions, 1)))
+        self.start_telemetry = None  # where the rover was before its first move
+        self.start_picture = None
         self.alive = alive
         self.limits = dict(limits)
         self.clock = clock
@@ -318,6 +353,7 @@ class HarnessRun(threading.Thread):
         self.picture_seq = 0
         self.stopped_at = self.clock()
         self.stop_reason = ''
+        self.success = False
 
     # --- control ---------------------------------------------------------------
     def stop(self, reason='Stopped by the operator'):
@@ -354,7 +390,10 @@ class HarnessRun(threading.Thread):
     # --- the loop --------------------------------------------------------------
     def run(self):
         try:
-            self._event('info', f'{self.harness.label} ({self.harness.model}) drives: "{self.instruction}"')
+            self._event('info', f'{self.harness.label} ({self.harness.model}) drives: "{self.instructions[0]}"'
+                        if len(self.stages) == 1 else
+                        f'{self.harness.label} ({self.harness.model}) drives {len(self.stages)} stages. '
+                        f'Stage 1: "{self.instructions[0]}"')
             self._loop()
         except _Stop as stop:
             self.outcome, self.note = 'stopped', str(stop)
@@ -373,6 +412,10 @@ class HarnessRun(threading.Thread):
                 self._event('error', f'Final stop failed: {type(exc).__name__}: {exc}'[:300])
             if not confirmed:
                 self._event('error', 'The rover did not confirm the final stop: use STOP on the page.')
+            with self.lock:
+                for stage in self.stages:
+                    if stage['status'] == 'active':
+                        stage['status'] = 'failed'
             self.ended = self.clock()
             self._set('ended', self.note)
 
@@ -390,11 +433,24 @@ class HarnessRun(threading.Thread):
             self._set('looking', 'Waiting for a fresh picture')
             pictures = self._capture(cameras)
             before = self.rover.telemetry()
+            if self.start_telemetry is None:  # the starting position: before the first move
+                self.start_telemetry = before or {}
+                front = next((p for p in pictures if p.camera == FRONT), None)
+                self.start_picture = front.jpeg if front is not None else None
+            if self._needs_start_picture():
+                pictures = pictures + [Picture(FRONT, self.start_picture, self.clock() - self.started,
+                                               'starting position (front camera before the first move)')]
             decision = self._ask(system, before, pictures, tools)
             self._check()  # STOP while the model was thinking: do not act on its reply
             tool, arguments = decision
-            if tool in {'done', 'give_up'}:
-                self.history.append({'step': self.step, 'tool': tool, **arguments})
+            if tool == 'done':
+                self.history.append({'step': self.step, 'tool': tool, 'stage': self.stage + 1, **arguments})
+                if self._complete_stage(arguments['note']):
+                    return self._finish('done', arguments['note'])
+                cameras = (FRONT,)
+                continue
+            if tool == 'give_up':
+                self.history.append({'step': self.step, 'tool': tool, 'stage': self.stage + 1, **arguments})
                 return self._finish(tool, arguments['note'])
             if tool == 'look':
                 cameras = {'front': (FRONT,), 'rear': (REAR,), 'both': (FRONT, REAR)}[arguments['camera']]
@@ -410,10 +466,41 @@ class HarnessRun(threading.Thread):
             after = self.rover.telemetry()
             self.history.append({'step': self.step, 'tool': tool, **arguments, **self._effect(before, after)})
 
+    def _complete_stage(self, note):
+        """Close the current stage; True when it was the last one."""
+        with self.lock:
+            stage = self.stages[self.stage]
+            stage.update(status='done', step=self.step, t=round(self.clock() - self.started, 1), note=note)
+            self.stage += 1
+            last = self.stage >= len(self.stages)
+            if not last:
+                self.stages[self.stage]['status'] = 'active'
+        if len(self.stages) > 1:
+            self._event('stage', f'Stage {self.stage} of {len(self.stages)} done: {note}')
+            if not last:
+                self._event('info', f'Stage {self.stage + 1}: "{self.stages[self.stage]["instruction"]}"')
+        return last
+
+    def _needs_start_picture(self):
+        """The starting position matters after the first stage, or when the instruction mentions it."""
+        if self.start_picture is None or self.step == 1:
+            return False
+        return self.stage > 0 or bool(RETURN_WORDS.search(self.stages[min(self.stage, len(self.stages) - 1)]['instruction']))
+
     def _finish(self, outcome, note):
+        with self.lock:
+            self.success = outcome == 'done' and all(stage['status'] == 'done' for stage in self.stages)
+            for stage in self.stages:
+                if stage['status'] == 'active':
+                    stage['status'] = 'failed'
         self.outcome, self.note = outcome, note
-        names = {'done': 'Done', 'give_up': 'Gave up', 'limit': 'Stopped at a limit'}
-        self._event('end', f'{names[outcome]}: {note}')
+        done = sum(stage['status'] == 'done' for stage in self.stages)
+        if self.success:
+            text = f'Success: {note}' if len(self.stages) == 1 else f'Success: all {len(self.stages)} stages done. {note}'
+        else:
+            names = {'done': 'Done', 'give_up': 'Gave up', 'limit': 'Stopped at a limit'}
+            text = f'{names[outcome]}: {note}' + (f' ({done} of {len(self.stages)} stages done)' if len(self.stages) > 1 else '')
+        self._event('end', text)
 
     def _capture(self, cameras):
         """Pictures for this step: frames received after the rover stopped (and settled), waiting up to frame_wait_s."""
@@ -502,19 +589,70 @@ class HarnessRun(threading.Thread):
         return effect
 
     # --- the request text ------------------------------------------------------
+    def _instruction_lines(self):
+        if len(self.stages) == 1:
+            return [f'Instruction from the operator: {self.instructions[0]}']
+        lines = [f'Instruction from the operator, in {len(self.stages)} stages to do in order:']
+        for i, stage in enumerate(self.stages, 1):
+            if stage['status'] == 'done':
+                lines.append(f'{i}. {stage["instruction"]} DONE at step {stage["step"]}: "{stage["note"]}"')
+            elif stage['status'] == 'active':
+                lines.append(f'{i}. {stage["instruction"]} <- CURRENT STAGE')
+            else:
+                lines.append(f'{i}. {stage["instruction"]} (later)')
+        more = self.stage < len(self.stages) - 1
+        lines.append('Call `done` when the current stage is complete; '
+                     + ('the run then continues with the next stage.' if more else 'this is the last stage, so `done` ends the run.'))
+        return lines
+
+    def _start_line(self, telemetry):
+        start, now = gps_fix(self.start_telemetry), gps_fix(telemetry)
+        if self.start_telemetry is None or self.step == 1:
+            return None
+        if not start or not now:
+            return 'Starting position: GPS has no fix, so use the picture of the starting position.'
+        distance = metres(now, start)
+        text = f'Starting position: GPS {start[0]:.6f}, {start[1]:.6f}; you are about {distance:.1f} m from it'
+        heading = (telemetry or {}).get('heading_deg')
+        if distance >= 1.0 and isinstance(heading, (int, float)) and math.isfinite(heading):
+            relative = (bearing_deg(now, start) - heading + 540) % 360 - 180
+            side = 'straight ahead' if abs(relative) < 10 else f'{abs(relative):.0f}° to your {"right" if relative > 0 else "left"}'
+            text += f', at compass bearing {bearing_deg(now, start):.0f}°, {side}'
+        return text + '. GPS can be off by a few metres: trust the pictures for the last metres.'
+
+    def _stall_line(self):
+        recent = self.history[-STALL_STEPS:]
+        if (len(recent) < STALL_STEPS or any(item['tool'] != 'drive' or abs(item.get('forward', 0)) < 0.05
+                                              or 'moved_m' not in item for item in recent)):
+            return None
+        moved = sum(item['moved_m'] for item in recent)
+        if moved >= STALL_M:
+            return None
+        return (f'Warning: your last {STALL_STEPS} moves covered only {moved:.1f} m by GPS although you drove: the rover '
+                'may be stuck or slipping. Try another way (rotate, reverse, go around) instead of repeating the move.')
+
     def step_text(self, telemetry, pictures, feedback=''):
         elapsed = self.clock() - self.started
-        lines = [f'Instruction from the operator: {self.instruction}', '',
+        lines = [*self._instruction_lines(), '',
                  f'Step {self.step} of at most {self.max_steps}; {elapsed:.0f} s used of {self.max_run_s:.0f} s.',
                  f'Rover now: {describe_rover(telemetry)}']
+        start = self._start_line(telemetry)
+        if start:
+            lines.append(start)
         recent = self.history[-HISTORY_STEPS:]
         if recent:
             lines += ['', 'Your recent steps (oldest first):']
             lines += [self._history_line(item) for item in recent]
         else:
             lines += ['', 'This is the first step: the rover has not moved yet.']
+        stall = self._stall_line()
+        if stall:
+            lines += ['', stall]
         lines.append('')
         for picture in pictures:
+            if picture.title:
+                lines.append(f'Attached: the {picture.label}, for reference.')
+                continue
             stale = f' It is {picture.age_s:.1f} s old: the video may be lagging.' if picture.age_s > STALE_FRAME_S else ''
             lines.append(f'Attached: {picture.label} picture, taken after the rover stopped.{stale}')
         if feedback:
@@ -537,6 +675,8 @@ class HarnessRun(threading.Thread):
         if item['tool'] == 'look':
             wait = f", waited {item['wait_seconds']:g} s" if item.get('wait_seconds') else ''
             return f"{item['step']}. look {item['camera']}{wait}.{note}"
+        if item['tool'] == 'done' and 'stage' in item:
+            return f"{item['step']}. done with stage {item['stage']}.{note}"
         return f"{item['step']}. {item['tool']}.{note}"
 
     # --- what the page shows ---------------------------------------------------
@@ -544,7 +684,10 @@ class HarnessRun(threading.Thread):
         with self.lock:
             return {'id': self.harness.spec.id, 'provider': self.harness.provider, 'label': self.harness.label,
                     'model': self.harness.model,
-                    'instruction': self.instruction, 'status': self.status, 'detail': self.detail,
+                    'instruction': self.instruction, 'instructions': list(self.instructions),
+                    'stages': [dict(stage) for stage in self.stages], 'stage': min(self.stage, len(self.stages) - 1),
+                    'success': self.success, 'max_run_s': self.max_run_s,
+                    'status': self.status, 'detail': self.detail,
                     'outcome': self.outcome, 'note': self.note, 'step': self.step, 'max_steps': self.max_steps,
                     'elapsed_s': round((self.ended or self.clock()) - self.started, 1), 'running': self.running(),
                     'usage': dict(self.usage), 'picture_seq': self.picture_seq, 'log': list(self.log)[-60:]}

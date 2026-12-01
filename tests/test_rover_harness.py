@@ -568,3 +568,82 @@ def test_only_this_computers_page_can_drive_the_rover(page):
     assert raw('GET', '/api/state', {'Host': f'localhost:{port}'})[0] == 200
     status, body = raw('POST', '/api/connect', {'Origin': own, 'Content-Type': 'application/json'}, json.dumps({'bot': 'frodobot-x'}))
     assert status == 200 and body['ok']
+
+
+# --- several instructions: stages done in order, success only when every one is done -------------
+
+def test_two_instructions_succeed_only_after_both_are_done():
+    harness = Scripted([drive(), finish(note='At the tree.'), drive(), finish(note='Back at the start.')])
+    rover = FakeRover()
+    job = run(harness, rover, instruction=['Drive to the nearest tree.', 'Return to your starting position.'])
+    assert job.outcome == 'done' and job.success
+    assert [(s['status'], s['step']) for s in job.stages] == [('done', 2), ('done', 4)]
+    first, after_stage_1 = harness.requests[0]['text'], harness.requests[2]['text']
+    assert 'in 2 stages to do in order' in first and '1. Drive to the nearest tree. <- CURRENT STAGE' in first
+    assert '2. Return to your starting position. (later)' in first
+    assert '1. Drive to the nearest tree. DONE at step 2: "At the tree."' in after_stage_1
+    assert '2. Return to your starting position. <- CURRENT STAGE' in after_stage_1
+    assert 'this is the last stage' in after_stage_1
+    # after the first stage the model also gets where it started: GPS distance and the starting picture
+    assert 'Starting position: GPS' in after_stage_1 and 'm from it' in after_stage_1
+    labels = [p.label for p in harness.requests[2]['pictures']]
+    assert labels[0] == 'front camera' and labels[-1].startswith('starting position')
+    assert job.snapshot()['success'] and any(e['kind'] == 'stage' for e in job.log)
+
+
+def test_giving_up_or_a_limit_in_a_later_stage_is_not_a_success():
+    job = run(Scripted([finish(note='At the tree.'), finish('give_up', 'Stuck on the slope.')]), FakeRover(),
+              instruction=['Drive to the tree.', 'Come back.'])
+    assert job.outcome == 'give_up' and not job.success
+    assert [s['status'] for s in job.stages] == ['done', 'failed']
+    assert '1 of 2 stages done' in job.log[-1]['text']
+
+    job = run(Scripted([drive(), drive()]), FakeRover(), instruction=['Drive to the tree.', 'Come back.'], max_steps=2)
+    assert job.outcome == 'limit' and not job.success
+    assert [s['status'] for s in job.stages] == ['failed', 'pending']
+
+
+def test_too_many_or_no_instructions_are_refused():
+    with pytest.raises(ValueError):
+        HarnessRun(Scripted([]), FakeRover(), [' ', ''])
+    with pytest.raises(ValueError):
+        HarnessRun(Scripted([]), FakeRover(), [f'Step {n}.' for n in range(11)])
+
+
+class StuckRover(FakeRover):
+    def command(self, forward, turn):
+        self.commands.append((forward, turn, time.monotonic()))  # the wheels spin; the GPS does not move
+
+
+def test_the_model_is_told_when_its_moves_go_nowhere():
+    harness = Scripted([drive(), drive(), drive(), finish()])
+    run(harness, StuckRover())
+    assert 'may be stuck or slipping' in harness.requests[3]['text']
+    assert 'may be stuck' not in harness.requests[2]['text']
+
+
+def test_the_page_runs_several_instructions_with_its_own_limits(page, monkeypatch):
+    operator, call = page
+    html = call('/open')[1].decode()
+    for name in ('instructionList', 'addInstruction', 'maxSteps', 'maxMinutes', 'aiStages'):
+        assert f'id="{name}"' in html
+    connect(call)
+    script = Scripted([finish(note='At the tree.'), finish(note='Back.')])
+    monkeypatch.setenv('SCRIPTED_KEY', 'x')
+    monkeypatch.setattr(rover_ui, 'MODELS', MODELS + (SCRIPTED,))
+    monkeypatch.setattr(rover_ui, 'make_harness', lambda spec: script)
+    for bad, error in (({'instructions': [f'S{n}' for n in range(11)]}, 'At most 10'),
+                       ({'instructions': ['Go.'], 'max_steps': 3}, 'Max steps'),
+                       ({'instructions': ['Go.'], 'max_minutes': 0}, 'Max minutes')):
+        status, body = call('/api/harness/start', {'model': 'scripted-1', **bad})
+        assert status == 409 and error in json.loads(body)['error']
+    status, body = call('/api/harness/start', {'model': 'scripted-1', 'instructions': ['Drive to the tree.', ' ', 'Come back.'],
+                                               'max_steps': 20, 'max_minutes': 15})
+    assert status == 200, body
+    assert wait_until(lambda: not state(call)['harness']['active'], 5)
+    h = state(call)['harness']
+    assert h['ride']['instructions'] == ['Drive to the tree.', 'Come back.']
+    assert h['run']['success'] and h['run']['max_steps'] == 20 and h['run']['max_run_s'] == 900
+    record = json.loads(Path(h['ride']['record']).read_text())
+    assert record['success'] and [s['status'] for s in record['stages']] == ['done', 'done']
+    assert record['prompt'] == '1. Drive to the tree.\n2. Come back.'

@@ -377,17 +377,55 @@
   /* ---------- Open track instruction: typed before the session starts ---------- */
   const keep = { get(key, fallback) { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch (e) { return fallback; } },
     set(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* private window */ } } };
-  const EXAMPLES = ['Drive to the tree and stop next to it.', 'Turn around and drive to the nearest bench, then stop.',
-    'Follow the path to the next corner without touching the planters or kerbs, and stop.', 'Go around the parked car and stop behind it.'];
+  const EXAMPLES = ['Drive to the nearest tree and stop next to it.', 'Return to your starting position.',
+    'Turn around and drive to the nearest bench, then stop.', 'Follow the path to the next corner without touching the planters or kerbs, and stop.',
+    'Go around the parked car and stop behind it.'];
+  // The Open page's instruction list: one box per instruction, done in order (box 1 is #instruction).
+  const MAX_INSTRUCTIONS = 10;
+  let lastInstructionBox = null;
+  const instructionBoxes = () => $('instructionList') ? [...$('instructionList').querySelectorAll('textarea')] : ($('instruction') ? [$('instruction')] : []);
+  const allInstructions = () => instructionBoxes().map(t => t.value.trim()).filter(Boolean);
+  function renumberInstructions() {
+    instructionBoxes().forEach((t, i) => { t.closest('.instr').querySelector('.instr-n').textContent = String(i + 1); });
+    if ($('addInstruction')) $('addInstruction').disabled = instructionBoxes().length >= MAX_INSTRUCTIONS || instructionBoxes()[0].disabled;
+    keep.set('rc-rover-instruction-list', instructionBoxes().map(t => t.value));
+  }
+  function addInstructionBox(text) {
+    if (instructionBoxes().length >= MAX_INSTRUCTIONS) return null;
+    const row = document.createElement('div');
+    row.className = 'instr';
+    row.innerHTML = '<span class="instr-n"></span><textarea rows="2" placeholder="Then: return to your starting position."></textarea><button type="button" class="remove" title="Remove this instruction">×</button>';
+    $('instructionList').appendChild(row);
+    const box = row.querySelector('textarea');
+    box.value = text || '';
+    row.querySelector('.remove').onclick = () => { if (box.disabled) return; row.remove(); renumberInstructions(); box.dispatchEvent(new Event('input', { bubbles: true })); $('instruction').dispatchEvent(new Event('input', { bubbles: true })); };
+    renumberInstructions();
+    return box;
+  }
   function renderInstructionSuggestions() {
     if (!$('instructionSugg')) return;
     const recent = keep.get('rc-rover-instructions', []).filter(t => !EXAMPLES.includes(t));
     $('instructionSugg').innerHTML = recent.concat(EXAMPLES).slice(0, 8).map(t => `<button type="button" data-text="${escHtml(t)}">${escHtml(t)}</button>`).join('');
-    $('instructionSugg').querySelectorAll('[data-text]').forEach(b => { b.onclick = () => { if ($('instruction').disabled) return; $('instruction').value = b.dataset.text; $('instruction').dispatchEvent(new Event('input')); $('instruction').focus(); }; });
+    $('instructionSugg').querySelectorAll('[data-text]').forEach(b => { b.onclick = () => {
+      if ($('instruction').disabled) return;
+      const boxes = instructionBoxes();
+      const box = (lastInstructionBox && boxes.includes(lastInstructionBox) && !lastInstructionBox.value.trim()) ? lastInstructionBox
+        : boxes.find(t => !t.value.trim()) || (boxes.length < MAX_INSTRUCTIONS && $('instructionList') ? addInstructionBox('') : lastInstructionBox || boxes[0]);
+      box.value = b.dataset.text; box.dispatchEvent(new Event('input', { bubbles: true })); box.focus();
+    }; });
   }
   if ($('instruction')) {
     renderInstructionSuggestions();
-    $('instruction').addEventListener('keydown', e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) ($('rideStart') || $('start')).onclick(); });
+    const list = $('instructionList') || $('instruction');
+    list.addEventListener('keydown', e => { if (e.target.tagName === 'TEXTAREA' && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) ($('rideStart') || $('start')).onclick(); });
+    if ($('instructionList')) {
+      list.addEventListener('focusin', e => { if (e.target.tagName === 'TEXTAREA') lastInstructionBox = e.target; });
+      list.addEventListener('input', () => keep.set('rc-rover-instruction-list', instructionBoxes().map(t => t.value)));
+      const saved = keep.get('rc-rover-instruction-list', []);
+      if (saved.length) { $('instruction').value = saved[0] || ''; saved.slice(1).forEach(text => addInstructionBox(text)); }
+      $('addInstruction').onclick = () => { const box = addInstructionBox(''); if (box) box.focus(); };
+      renumberInstructions();
+    }
   }
   let sceneFor = null;
   function renderInstruction(s) {
@@ -792,20 +830,35 @@
     }
     function chosen(s) { return (((s.harness || {}).drivers) || []).find(d => d.id === selected); }
     $('rideStart').onclick = async () => {
-      const s = state, d = chosen(s), text = $('instruction').value.trim();
-      const why = !text ? ['Write the instruction first (step 1).', $('instruction')] : !d ? ['Pick a model (step 2).']
+      const s = state, d = chosen(s), texts = allInstructions();
+      const steps = Number($('maxSteps').value), minutes = Number($('maxMinutes').value);
+      const why = !texts.length ? ['Write the instruction first (step 1).', $('instruction')] : !d ? ['Pick a model (step 2).']
+        : !(steps >= 5 && steps <= 200) ? ['Max steps must be between 5 and 200 (step 4).', $('maxSteps')]
+        : !(minutes >= 1 && minutes <= 60) ? ['Max minutes must be between 1 and 60 (step 4).', $('maxMinutes')]
         : !d.key_set ? [`${d.env_key} is empty in the client .env (step 2).`] : keyState(d) === 'bad' ? [`${d.label}: ${d.check.error}`]
         : !s.manual ? ['Connect the rover first (step 3).', $('bot')] : null;
       if (why) { notice = why[0]; render(s); if (why[1]) why[1].focus(); return; }
-      keep.set('rc-rover-instructions', [text].concat(keep.get('rc-rover-instructions', []).filter(t => t !== text)).slice(0, 6));
+      keep.set('rc-rover-instructions', texts.concat(keep.get('rc-rover-instructions', []).filter(t => !texts.includes(t))).slice(0, 6));
+      keep.set('rc-rover-limits', { steps, minutes });
       renderInstructionSuggestions();
       notice = '';
       $('rideStart').disabled = true;
-      const data = await api('/api/harness/start', { model: d.id, instruction: text });
+      const data = await api('/api/harness/start', { model: d.id, instructions: texts, max_steps: steps, max_minutes: minutes });
       if (data.error) { notice = data.error; render(state); }
     };
     $('rideStop').onclick = $('aiStop').onclick = () => api('/api/harness/stop', {});
-    $('instruction').addEventListener('input', () => { notice = ''; render(state); });
+    ($('instructionList') || $('instruction')).addEventListener('input', () => { notice = ''; render(state); });
+    const limits = keep.get('rc-rover-limits', null);
+    if (limits) { $('maxSteps').value = limits.steps; $('maxMinutes').value = limits.minutes; }
+    function renderStages(ride, run) {
+      const stages = run ? run.stages : (ride.instructions || [ride.instruction]).map((text, i) => ({ instruction: text, status: i ? 'pending' : 'active' }));
+      const marks = { done: '✓', active: '▶', pending: String.fromCharCode(183), failed: '✗' };
+      const html = (stages || []).map((st, i) => `<li class="${escHtml(st.status)}"><span class="mark">${marks[st.status] || ''}</span>` +
+        `<div>${stages.length > 1 ? `<b>${i + 1}.</b> ` : ''}${escHtml(st.instruction)}` +
+        (st.status === 'done' ? `<small>done at step ${st.step} · ${st.t} s · ${escHtml(st.note || '')}</small>` : '') +
+        (st.status === 'failed' ? '<small>not completed</small>' : '') + '</div></li>').join('');
+      if ($('aiStages').innerHTML !== html) $('aiStages').innerHTML = html;
+    }
     const num = (v, digits) => (v >= 0 ? '+' : '') + Number(v).toFixed(digits);
     function args(e) {
       const a = e.arguments || {};
@@ -826,6 +879,12 @@
           `<div>${line ? `<div class="args">${escHtml(line)}</div>` : ''}<div>${escHtml(e.text)}</div></div></li>`;
       }).join('');
     }
+    function outcomeOf(run) {  // success means every instruction was completed
+      const stages = run.stages || [], done = stages.filter(st => st.status === 'done').length;
+      if (run.success) return [stages.length > 1 ? `Success · ${done}/${stages.length} instructions` : 'Success', 'good'];
+      const [word, tone] = OUTCOME[run.outcome] || ['Ended', ''];
+      return [stages.length > 1 ? `${word} · ${done}/${stages.length} instructions` : word, tone === 'good' ? 'badc' : tone];
+    }
     function rideLine(ride, run) {
       const where = (ride.ride_id ? ` <b>${escHtml(ride.ride_id)}</b>` : '') + (ride.mission ? ` on <b>${escHtml(ride.mission)}</b>` : '');
       if (ride.phase === 'starting') return `${escHtml(ride.detail || 'Opening the ride')}…`;
@@ -833,7 +892,7 @@
       if (ride.phase === 'ending') return `The model stopped. Stopping the rover and ending the ride${where} (end_ride)…`;
       if (ride.phase === 'reconnecting') return `Ride${where} <b>ended</b> on FrodoBots, recording off. Reconnecting the camera preview…`;
       if (ride.phase === 'error') return `<span class="err">Failed: ${escHtml(ride.error)}</span>`;
-      const [word] = run ? (OUTCOME[run.outcome] || ['Ended']) : ['Ended'];
+      const [word] = run ? outcomeOf(run) : ['Ended'];
       return `Ride${where} ended · <b>${escHtml(word)}</b>${ride.detail ? ': ' + escHtml(ride.detail) : ''}`;
     }
     function render(s) {
@@ -849,14 +908,18 @@
         line.className = 'keyline' + (tone ? ' ' + tone : '');
       });
       const live = s.link_phase === 'connected' && s.link_live;
-      const done = [!!$('instruction').value.trim(), !!d && ['ok', 'checking'].includes(keyState(d)), !!(live && s.manual), active];
+      const done = [allInstructions().length > 0, !!d && ['ok', 'checking'].includes(keyState(d)), !!(live && s.manual), active];
       const current = active ? 3 : Math.max(0, done.indexOf(false));
       STEPS.forEach((id, i) => {
         $(id).classList.toggle('done', i < 3 && done[i]);
         $(id).classList.toggle('current', i === current);
         $(id).querySelector('.tick').textContent = i < 3 && done[i] ? '✓ done' : '';
       });
-      $('instruction').disabled = active || !!s.running;
+      instructionBoxes().forEach(t => { t.disabled = active || !!s.running; });
+      $('instructionList').querySelectorAll('.remove').forEach(b => { b.disabled = active || !!s.running; });
+      $('addInstruction').disabled = active || !!s.running || instructionBoxes().length >= MAX_INSTRUCTIONS;
+      $('maxSteps').disabled = $('maxMinutes').disabled = active;
+      if (active && ride && ride.max_steps) { $('maxSteps').value = ride.max_steps; $('maxMinutes').value = Math.round(ride.max_minutes); }
       const closing = !!ride && ['ending', 'reconnecting'].includes(ride.phase);  // the rover is already stopped
       $('rideStart').hidden = active; $('rideStop').hidden = !active || closing;
       $('rideStart').disabled = !done.slice(0, 3).every(Boolean) || !!s.running;
@@ -870,7 +933,7 @@
         ride.run_id ? `run <span class="kbd">${escHtml(ride.run_id)}</span>` : ''].filter(Boolean).join(' · ');
       $('aiLabel').textContent = `${ride.label} · ${(drivers.find(x => x.id === ride.model) || {}).model || ride.model}`;
       const [word, tone] = !run ? [RIDE[ride.phase] || ride.phase, ride.phase === 'error' ? 'badc' : 'live']
-        : run.running ? [STATUS[run.status] || run.status, 'live'] : (OUTCOME[run.outcome] || ['Ended', '']);
+        : run.running ? [(STATUS[run.status] || run.status) + ((run.stages || []).length > 1 ? ` · instruction ${run.stage + 1}/${run.stages.length}` : ''), 'live'] : outcomeOf(run);
       $('aiState').textContent = word;
       $('aiState').className = 'chip' + (tone ? ' ' + tone : '');
       $('aiDetail').textContent = !run ? (ride.error || ride.detail || '') : run.running ? run.detail : run.note;
@@ -878,7 +941,7 @@
       $('aiFigures').innerHTML = run ? [[`${run.step}/${run.max_steps}`, 'steps'], [`${Math.round(run.elapsed_s)} s`, 'elapsed'],
         [`${(usage.input_tokens || 0).toLocaleString()} / ${(usage.output_tokens || 0).toLocaleString()}`, 'tokens in / out']]
         .map(([v, k]) => `<div><b>${escHtml(v)}</b><small>${k}</small></div>`).join('') : '';
-      $('aiInstruction').textContent = `Instruction: ${ride.instruction || ''}`;
+      renderStages(ride, run);
       $('aiStop').hidden = !active || closing;
       if (run && run.picture_seq && run.picture_seq !== pictureSeq) { pictureSeq = run.picture_seq; $('aiPicture').src = '/harness/picture.jpg?seq=' + pictureSeq; }
       $('aiPicture').hidden = !run || !run.picture_seq;
