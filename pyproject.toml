@@ -47,6 +47,8 @@ asyncio_mode = "auto"
 # DROID pins protobuf 3.20.1; keep the Client's generated protocol on protobuf 6.
 # Runtime compatibility with DROID still needs hardware validation.
 override-dependencies = ["protobuf>=6.33.5,<7"]
+# The eval GUI pins anthropic 1.x; the operator page's AI drivers need 2.x. Install one or the other.
+conflicts = [[{ extra = "gui" }, { extra = "ai-drivers" }]]
 
 [tool.uv.sources]
 droid = { git = "https://github.com/droid-dataset/droid.git", rev = "33ae6a67274f36d2e29525b86f23a56616ef43a7" }
