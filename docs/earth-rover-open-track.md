@@ -105,7 +105,7 @@ All run at low effort (`effort` / `reasoning.effort` / `thinking_level`).
 
 To add a model of a provider that already has an adapter, add one `ModelSpec` to `MODELS`. A new provider (xAI, …) needs a `Harness` subclass with `make_client` and `decide`, registered in `ADAPTERS`. The loop, the tools and the limits stay shared.
 
-Install the SDKs with `pip install -e '.[ai-drivers]'`, fill the key, and restart the page (it reads `.env` at start).
+Install the SDKs with `pip install -e '.[ai-drivers]'`, fill the key, and restart the page (it reads `.env` at start). Gemini needs Python 3.11+ (google-genai 3 does not install on 3.10).
 
 Both share one stop-and-look loop (`rover_harness/base.py`):
 - **When it sends a picture.** Every step, once the rover has stopped and settled (0.5 s), it waits for a front-camera frame received after that moment, so the model never sees a picture from before its last move. The rear camera goes in only after the model asks for it.

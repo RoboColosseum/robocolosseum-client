@@ -21,6 +21,12 @@ from test_rover_ui import connect, page, state, wait_until  # noqa: F401  (the p
 FAST = {'settle_s': 0.01, 'frame_wait_s': 0.3}
 
 
+def needs_sdk(*modules):
+    """Skip a provider test when its SDK (the ai-drivers extra) is not installed; CI installs it."""
+    for module in modules:
+        pytest.importorskip(module, reason='The AI drivers are an optional extra (ai-drivers)')
+
+
 class FakeRover:
     """Frames stamped when read, telemetry, and a log of the commands and stops it got."""
 
@@ -152,6 +158,7 @@ def test_adding_a_model_is_one_spec_and_new_providers_need_an_adapter():
 
 
 def test_the_effort_comes_from_the_model_spec():
+    needs_sdk('anthropic')
     recorder = Recorder(SimpleNamespace(stop_reason='end_turn', model='m', usage=None, content=[]))
     spec = ModelSpec('claude-x', 'Claude X', 'anthropic', 'claude-x', 'ANTHROPIC_API_KEY', effort='medium')
     AnthropicHarness(spec, client=SimpleNamespace(beta=SimpleNamespace(messages=recorder))).decide('s', 't', [picture()], base.tool_specs())
@@ -286,6 +293,7 @@ class Recorder:
 
 
 def test_anthropic_request_and_reply():
+    needs_sdk('anthropic')
     block = lambda **kw: SimpleNamespace(**kw)
     response = SimpleNamespace(stop_reason='tool_use', model='claude-opus-5-5', usage=SimpleNamespace(input_tokens=900, output_tokens=40),
                                content=[block(type='thinking', thinking=''), block(type='text', text='Turning to look.'),
@@ -305,6 +313,7 @@ def test_anthropic_request_and_reply():
 
 
 def test_anthropic_refusal_stops_and_no_tool_call_is_re_asked():
+    needs_sdk('anthropic')
     refused = SimpleNamespace(stop_reason='refusal', model='claude-opus-5-5', usage=None, content=[],
                               stop_details=SimpleNamespace(category='general_harms'))
     harness = AnthropicHarness(find('claude-opus-5-5'), client=SimpleNamespace(beta=SimpleNamespace(messages=Recorder(refused))))
@@ -317,6 +326,7 @@ def test_anthropic_refusal_stops_and_no_tool_call_is_re_asked():
 
 
 def test_openai_request_and_reply():
+    needs_sdk('openai')
     call = SimpleNamespace(type='function_call', name='look', arguments='{"camera":"rear","wait_seconds":1,"note":"n"}', call_id='c1')
     response = SimpleNamespace(output=[SimpleNamespace(type='reasoning'), call], output_text='', model='gpt-6.2-astra',
                                usage=SimpleNamespace(input_tokens=800, output_tokens=30), incomplete_details=None)
@@ -334,6 +344,7 @@ def test_openai_request_and_reply():
 
 
 def gemini_reply(payload):
+    needs_sdk('google.genai')
     from google.genai import types
     recorder = Recorder(types.GenerateContentResponse.model_validate(payload))
     return recorder, GeminiHarness(find('gemini-4-hydrogen'), client=SimpleNamespace(models=SimpleNamespace(generate_content=recorder.create)))
@@ -519,6 +530,7 @@ def test_the_page_checks_each_key_in_the_background(page, monkeypatch):
 
 
 def test_each_adapter_checks_its_key_with_a_free_model_lookup():
+    needs_sdk('anthropic', 'openai', 'google.genai')
     seen = []
     anthropic_client = SimpleNamespace(models=SimpleNamespace(retrieve=lambda model: seen.append(('anthropic', model))))
     openai_client = SimpleNamespace(models=SimpleNamespace(retrieve=lambda model: seen.append(('openai', model))))
