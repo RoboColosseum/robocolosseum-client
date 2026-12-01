@@ -72,6 +72,7 @@ How each step works:
 - The instruction can have several stages, done in order. Work only on the current stage.
 - Reply with exactly one tool call. The rover is still while you decide, and you see the result in the next step.
 - `drive` moves the rover for {min_seconds:g} to {max_seconds:g} s and then stops it. `forward` is the speed, from -{max_reverse:g} (reverse) to {max_forward:g}. `turn` is the turning rate, from -{max_turn:g} to {max_turn:g}: positive turns left, negative turns right. Use forward 0 with a turn to rotate in place, or forward with a turn to steer while driving, like a car. The ground changes how far a move goes, so check what each move actually did before the next one: each step says how much the camera view changed.
+- Turning in place (forward 0 with a turn) makes the rover drift backward, especially uphill, on grass or with a gentle turn: the wheels that go backward start first and stronger, and below a turn of about 0.4 the wheels on the other side may not move at all. Prefer turning while driving forward (forward 0.2 to 0.3 with the turn), like a car. When you must turn in place, use a turn of at least 0.4 and expect to lose a little ground.
 - Drive like a careful driver: when the way ahead is clear and open, use longer, faster moves (forward 0.4 to {max_forward:g}, 2 to {max_seconds:g} s). Uphill, on grass or loose ground, use more speed: at low speed the wheels slip. Near obstacles, edges or people, slow down and use short moves.
 - Pictures are taken once the rover has stopped and the camera view is still.
 - `look` keeps the rover still and gets a new picture in the next step: the front camera, the rear camera, or both. Use it to check behind you before reversing, to look again after waiting for someone to pass (wait_seconds), or when the last picture was unclear.
@@ -780,8 +781,10 @@ class HarnessRun(threading.Thread):
                 effect.append(f"compass changed {item['turned_deg']:+d}°")
             result = ('; '.join(effect) + ' (GPS and compass approximate)' if effect
                       else 'no change measured; compare the pictures') + '.'
+            pivot = (' Turning in place: the rover may have drifted backward.'
+                     if abs(item['forward']) < 0.05 and abs(item['turn']) > 0.05 else '')
             return (f"{item['step']}. drive forward {item['forward']:+.2f}, turn {item['turn']:+.2f} for "
-                    f"{item['seconds']:.1f} s.{note} Result: {result}")
+                    f"{item['seconds']:.1f} s.{note} Result: {result}{pivot}")
         if item['tool'] == 'look':
             wait = f", waited {item['wait_seconds']:g} s" if item.get('wait_seconds') else ''
             return f"{item['step']}. look {item['camera']}{wait}.{note}"

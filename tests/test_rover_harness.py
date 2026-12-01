@@ -659,6 +659,8 @@ def test_every_model_is_told_gps_is_only_a_hint():
         prompt = make_harness(spec).system_prompt()
         assert 'GPS and compass are approximate' in prompt and 'Never decide from GPS alone' in prompt
         assert 'The pictures are your main source' in prompt
+        assert 'Turning in place (forward 0 with a turn) makes the rover drift backward' in prompt
+        assert 'Prefer turning while driving forward' in prompt
 
 
 def test_the_model_gets_every_earlier_move_and_totals_since_the_start():
@@ -676,6 +678,9 @@ def test_the_model_gets_every_earlier_move_and_totals_since_the_start():
     assert 'the compass now differs from the start by' in text and '(approximate)' in text
     assert 'GPS moved about' in text and '(GPS and compass approximate)' in text
     assert 'the camera view changed a lot' in text  # forward moves change the (simulated) view
+    rotate = next(line for line in text.splitlines() if line.startswith('4. drive'))
+    assert rotate.endswith('Turning in place: the rover may have drifted backward.')
+    assert 'drifted backward' not in next(line for line in text.splitlines() if line.startswith('5. drive'))
 
 
 class LaggyRover(FakeRover):
