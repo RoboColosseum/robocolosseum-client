@@ -54,7 +54,7 @@ def state(call):
     return json.loads(call('/api/state')[1])
 
 
-def connect(call, bot='frodobot_x'):
+def connect(call, bot='frodobot-x'):
     assert json.loads(call('/api/connect', {'bot': bot})[1])['ok']
     assert wait_until(lambda: state(call)['link_phase'] == 'connected')
 
@@ -72,7 +72,7 @@ def test_prompts_become_forms_and_answers_flow_back(page, monkeypatch):
         seen['free'] = e.ask('Feedback (optional): ')
         print('Evaluation result submitted.')
     monkeypatch.setattr(e, 'run_evaluation', fake_run)
-    status, body = call('/api/start', {'bot': 'frodobot_x', 'mission': 'plaza', 'checkpoint': '', 'track': 'open', 'execute': False})
+    status, body = call('/api/start', {'bot': 'frodobot-x', 'mission': 'plaza', 'checkpoint': '', 'track': 'open', 'execute': False})
     assert status == 200 and json.loads(body)['ok']
     assert wait_until(lambda: state(call)['pending'] is not None)
     current = state(call)
@@ -85,7 +85,7 @@ def test_prompts_become_forms_and_answers_flow_back(page, monkeypatch):
     assert state(call)['pending']['options'] is None
     call('/api/answer', {'value': 'smooth run'})
     assert wait_until(lambda: state(call)['phase'] == 'finished')
-    assert seen == {'bot': 'frodobot_x', 'mission': 'plaza', 'track': 'open', 'choice': '2', 'free': 'smooth run'}
+    assert seen == {'bot': 'frodobot-x', 'mission': 'plaza', 'track': 'open', 'choice': '2', 'free': 'smooth run'}
     assert json.loads(call('/api/answer', {'value': 'late'})[1])['ok'] is False
 
 
@@ -95,14 +95,14 @@ def test_stop_abort_frame_and_results(page, monkeypatch, tmp_path):
     def fake_run(cfg, **kwargs):
         e.ask('press Enter to start', options=[('', 'Start trial')])
     monkeypatch.setattr(e, 'run_evaluation', fake_run)
-    call('/api/start', {'bot': 'frodobot_x'})
+    call('/api/start', {'bot': 'frodobot-x'})
     assert wait_until(lambda: state(call)['pending'] is not None)
     assert json.loads(call('/api/abort', {})[1])['ok'] and e.INTERRUPT.is_set()
     e.INTERRUPT.clear()
     call('/api/stop', {})
     assert wait_until(lambda: state(call)['phase'] == 'stopped')
     assert call('/frame.jpg')[0] == 404
-    status, body = call('/')
+    status, body = call('/open')
     assert status == 200 and b'Earth Rover operator' in body
     manifest = tmp_path / 'FT-1' / 'manifest.json'
     manifest.parent.mkdir()
@@ -119,8 +119,8 @@ def test_missions_endpoint_uses_the_backend_session(page, monkeypatch):
         def missions(self): return [{'slug': 'loop', 'type': 'checkpoints'}]
         def checkpoints(self, slug): return [{'sequence': 1, 'latitude': '1', 'longitude': '2'}]
         def close(self): pass
-    monkeypatch.setattr(e, 'rover_session', lambda cfg: Session() if cfg.adapter_config['bot_slug'] == 'frodobot_x' else None)
-    assert json.loads(call('/api/missions?bot=frodobot_x')[1])['missions'][0]['checkpoints'][0]['sequence'] == 1
+    monkeypatch.setattr(e, 'rover_session', lambda cfg: Session() if cfg.adapter_config['bot_slug'] == 'frodobot-x' else None)
+    assert json.loads(call('/api/missions?bot=frodobot-x')[1])['missions'][0]['checkpoints'][0]['sequence'] == 1
     assert 'note' in json.loads(call('/api/missions?bot=other')[1])
     assert 'error' in json.loads(call('/api/missions')[1])
 
@@ -141,7 +141,7 @@ def test_connect_first_then_the_trial_rides_on_the_shared_link(page, monkeypatch
     assert current['connected'] and current['mission'] is None and current['telemetry']['battery'] == 100
     status, body = call('/frame.jpg')
     assert status == 200 and body[:2] == b'\xff\xd8'
-    assert call('/api/connect', {'bot': 'frodobot_x'})[0] == 409  # already connected
+    assert call('/api/connect', {'bot': 'frodobot-x'})[0] == 409  # already connected
     assert call('/api/start', {'bot': 'other'})[0] == 409  # another rover needs a disconnect first
     preview = operator.link
     seen = {}
@@ -155,7 +155,7 @@ def test_connect_first_then_the_trial_rides_on_the_shared_link(page, monkeypatch
         robot.close()
         seen['after'] = (preview.started, preview.mission_slug, preview.stops)
     monkeypatch.setattr(e, 'run_evaluation', fake_run)
-    assert json.loads(call('/api/start', {'bot': 'frodobot_x', 'mission': 'plaza'})[1])['ok']
+    assert json.loads(call('/api/start', {'bot': 'frodobot-x', 'mission': 'plaza'})[1])['ok']
     assert wait_until(lambda: state(call)['phase'] == 'finished')
     assert seen['same_link'] and seen['mission'] == 'plaza'
     assert seen['after'][0] is True and seen['after'][1] is None and seen['after'][2] >= 1
@@ -167,7 +167,7 @@ def test_connect_first_then_the_trial_rides_on_the_shared_link(page, monkeypatch
 def test_start_explains_an_unreachable_router(page, monkeypatch):
     operator, call = page
     monkeypatch.setattr(e, 'run_evaluation', lambda cfg, **kwargs: None)
-    status, body = call('/api/start', {'bot': 'frodobot_x'})
+    status, body = call('/api/start', {'bot': 'frodobot-x'})
     assert status == 409 and 'not reachable' in json.loads(body)['error'] and 'start-router.sh' in json.loads(body)['error']
 
 
@@ -251,7 +251,7 @@ def test_static_files_are_served_from_the_package(page):
     assert call('/static/vendor/../browser.py')[0] == 404
     assert call('/static/../rover_ui.py')[0] == 404
     assert call('/static/')[0] == 404
-    status, body = call('/')
+    status, body = call('/open')
     assert b'/static/operator.js' in body and b'id="map"' in body and b'data-dir="forward"' in body
     assert b'id="front-player"' in body and b'AgoraRTC_N-4.24.2.js' in body
 
@@ -271,10 +271,10 @@ def test_diagnostics_and_events_reach_the_page(page):
     s = state(call)
     assert s['link_live'] and s['diagnostics']['transport'] == 'simulated'
     assert s['diagnostics']['rtm']['publishers'] == [1000, 1001] and 'front_image' in s['diagnostics']['frames']
-    assert any('Connected to frodobot_x' in line for line in s['events'])
+    assert any('Connected to frodobot-x' in line for line in s['events'])
     status, body = call('/api/diagnostics')
     dump = json.loads(body)
-    assert status == 200 and dump['bot'] == 'frodobot_x' and dump['diagnostics']['started'] and dump['events']
+    assert status == 200 and dump['bot'] == 'frodobot-x' and dump['diagnostics']['started'] and dump['events']
     call('/api/disconnect', {})
     assert any(line.endswith('Disconnected from the rover') for line in state(call)['events'])
     assert state(call)['diagnostics'] is None
@@ -338,7 +338,7 @@ def test_open_track_comparison_follows_each_side(page, monkeypatch, tmp_path):
         e.ask('Continue with the next evaluation? (y/n): ', options=[('y', 'Yes'), ('n', 'No')])
 
     monkeypatch.setattr(e, 'run_evaluation', fake_run)
-    assert json.loads(call('/api/start', {'bot': 'frodobot_x', 'mission': 'mission-1', 'checkpoint': '2', 'track': 'open'})[1])['ok']
+    assert json.loads(call('/api/start', {'bot': 'frodobot-x', 'mission': 'mission-1', 'checkpoint': '2', 'track': 'open'})[1])['ok']
 
     def answer_when(kind, value, side=None):
         assert wait_until(lambda: (state(call)['pending'] or {}).get('kind') == kind, timeout=5), kind
@@ -377,10 +377,170 @@ def test_a_fine_tune_session_has_no_comparison(page, monkeypatch):
     operator, call = page
     monkeypatch.setattr(operator, 'router_ok', lambda: True)
     monkeypatch.setattr(e, 'run_evaluation', lambda cfg, **kwargs: e.ask('trial navigation score (0-4): ', options=[('4', '4')]))
-    call('/api/start', {'bot': 'frodobot_x', 'track': 'fine-tuning'})
+    call('/api/start', {'bot': 'frodobot-x', 'track': 'fine-tuning'})
     assert wait_until(lambda: state(call)['pending'] is not None)
     current = state(call)
     assert current['session_track'] == 'fine-tuning' and current['comparison'] is None
     assert current['pending']['kind'] == 'score' and current['pending']['side'] == 'trial'
     call('/api/answer', {'value': '4'})
     assert wait_until(lambda: state(call)['phase'] == 'finished')
+
+
+# --- one page per track, and the Router / Policy Server pasted on the page -------------------------------
+
+def test_the_landing_page_links_both_track_pages(page):
+    operator, call = page
+    status, body = call('/')
+    assert status == 200 and b'Earth Rover operator' in body
+    assert b'href="/open"' in body and b'href="/fine-tuning"' in body
+
+
+@pytest.mark.parametrize('path,track,title', [('/open', 'open', b'Open track'),
+                                              ('/fine-tuning', 'fine-tuning', b'Fine-tune track')])
+def test_each_track_has_its_own_page(page, path, track, title):
+    operator, call = page
+    status, body = call(path)
+    assert status == 200
+    assert f'data-track="{track}"'.encode() in body and title in body
+    assert f'<input type="hidden" id="track" value="{track}">'.encode() in body
+    for marker in (b'id="routerUrl"', b'id="policyUrl"', b'id="applyEndpoints"', b'id="map"', b'data-dir="forward"',
+                   b'id="front-player"', b'/static/operator.js', b'AgoraRTC_N-4.24.2.js'):
+        assert marker in body, marker
+    # Both pages offer the switch to the other track.
+    assert b'href="/open"' in body and b'href="/fine-tuning"' in body
+
+
+def test_fine_tune_redirects_and_unknown_pages_are_404(page):
+    import http.client
+    operator, call = page
+    port = int(state_url_port(call))
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    connection.request('GET', '/fine-tune')
+    response = connection.getresponse()
+    assert response.status == 302 and response.getheader('Location') == '/fine-tuning'
+    response.read()
+    connection.close()
+    assert call('/no-such-page')[0] == 404
+
+
+def state_url_port(call):
+    """The test server's port, read back from the closure of the page fixture's call()."""
+    for cell in call.__closure__ or ():
+        value = cell.cell_contents
+        if isinstance(value, str) and value.startswith('http://127.0.0.1:'):
+            return value.rsplit(':', 1)[1]
+    raise AssertionError('no base URL in call()')
+
+
+@pytest.mark.parametrize('pasted,expected', [
+    ('https://robocolosseum-api.onrender.com/admin/overview', 'wss://robocolosseum-api.onrender.com'),
+    ('http://10.0.0.5:8443', 'ws://10.0.0.5:8443'),
+    ('robocolosseum-api.onrender.com', 'wss://robocolosseum-api.onrender.com'),
+    ('wss://router.example.com/ws', 'wss://router.example.com/ws'),
+    ('  wss://router.example.com/  ', 'wss://router.example.com'),
+])
+def test_router_url_accepts_what_the_operator_pastes(pasted, expected):
+    assert rover_ui.router_url(pasted) == expected
+
+
+@pytest.mark.parametrize('pasted', ['', '   ', 'ftp://router.example.com'])
+def test_router_url_rejects_empty_or_other_schemes(pasted):
+    with pytest.raises(ValueError):
+        rover_ui.router_url(pasted)
+
+
+@pytest.mark.parametrize('pasted,expected', [
+    ('', ''), ('  ', ''),
+    ('127.0.0.1:8010', 'ws://127.0.0.1:8010'),
+    ('http://localhost:8010', 'ws://localhost:8010'),
+    ('wss://policy.example.com/agent', 'wss://policy.example.com/agent'),
+])
+def test_policy_server_url_is_optional(pasted, expected):
+    assert rover_ui.policy_server_url(pasted) == expected
+
+
+def test_load_env_file_keeps_existing_variables_and_never_needs_quotes(tmp_path, monkeypatch):
+    for name in ('RC_TEST_OPENAI', 'RC_TEST_ANTHROPIC', 'RC_TEST_SDK', 'RC_TEST_PRESET'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('RC_TEST_PRESET', 'from-shell')
+    env = tmp_path / '.env'
+    env.write_text('# operator keys\n\nRC_TEST_OPENAI=sk-one\nexport RC_TEST_ANTHROPIC="sk-two"\n'
+                   "RC_TEST_SDK='sdk-three'\nRC_TEST_PRESET=from-file\nnot a variable\n")
+    loaded = rover_ui.load_env_file(env)
+    assert sorted(loaded) == ['RC_TEST_ANTHROPIC', 'RC_TEST_OPENAI', 'RC_TEST_SDK']
+    import os
+    assert os.environ['RC_TEST_OPENAI'] == 'sk-one' and os.environ['RC_TEST_ANTHROPIC'] == 'sk-two'
+    assert os.environ['RC_TEST_SDK'] == 'sdk-three' and os.environ['RC_TEST_PRESET'] == 'from-shell'
+    assert rover_ui.load_env_file(tmp_path / 'missing.env') == []
+
+
+@pytest.mark.parametrize('token,expected', [('', False), (None, False), ('REPLACE_WITH_CLIENT_TOKEN', False),
+                                            ('ct_live_123', True)])
+def test_client_token_set(token, expected):
+    assert rover_ui.client_token_set(token) is expected
+
+
+def test_endpoints_are_set_from_the_page_and_shown_in_state(page):
+    operator, call = page
+    current = state(call)['endpoints']
+    assert current['router_url'] == 'ws://localhost' and current['client_token'] is True
+    status, body = call('/api/endpoints', {'router': 'https://robocolosseum-api.onrender.com/admin',
+                                           'policy': '127.0.0.1:8010'})
+    data = json.loads(body)
+    assert status == 200
+    assert data['router_url'] == 'wss://robocolosseum-api.onrender.com'
+    assert data['api_url'] == 'https://robocolosseum-api.onrender.com'
+    assert data['policy_server_url'] == 'ws://127.0.0.1:8010'
+    assert set(data) >= {'router_url', 'api_url', 'policy_server_url', 'client_token', 'llm_providers'}
+    shown = state(call)
+    assert shown['endpoints']['router_url'] == 'wss://robocolosseum-api.onrender.com'
+    assert shown['api_url'] == 'https://robocolosseum-api.onrender.com'
+    assert operator.config.url == 'wss://robocolosseum-api.onrender.com'
+    # Clearing the Policy Server goes back to remote inference.
+    data = json.loads(call('/api/endpoints', {'router': 'wss://robocolosseum-api.onrender.com', 'policy': ''})[1])
+    assert data['policy_server_url'] == ''
+
+
+def test_endpoints_refuse_a_bad_url_or_a_running_session(page, monkeypatch):
+    operator, call = page
+    status, body = call('/api/endpoints', {'router': 'ftp://nowhere', 'policy': ''})
+    assert status == 409 and json.loads(body)['error']
+    assert operator.config.url == 'ws://localhost'
+    monkeypatch.setattr(operator, 'running', lambda: True)
+    status, body = call('/api/endpoints', {'router': 'https://robocolosseum-api.onrender.com', 'policy': ''})
+    assert status == 409 and 'Stop the session' in json.loads(body)['error']
+    assert operator.config.url == 'ws://localhost'
+
+
+def test_start_refuses_an_unknown_track_and_a_missing_client_token(page, monkeypatch):
+    operator, call = page
+    monkeypatch.setattr(operator, 'router_ok', lambda: True)
+    monkeypatch.setattr(e, 'run_evaluation', lambda cfg, **kwargs: None)
+    with pytest.raises(ValueError):
+        operator.start(bot='frodobot-x', track='fine-tune')
+    status, body = call('/api/start', {'bot': 'frodobot-x', 'track': 'sprint'})
+    assert status == 409 and 'track' in json.loads(body)['error']
+    from dataclasses import replace
+    operator.config = replace(operator.config, token='REPLACE_WITH_CLIENT_TOKEN')
+    with pytest.raises(RuntimeError, match='client token'):
+        operator.start(bot='frodobot-x', track='open')
+    assert not operator.running()
+
+
+def test_the_open_page_sends_the_typed_instruction_without_asking(page, monkeypatch):
+    operator, call = page
+    monkeypatch.setattr(operator, 'router_ok', lambda: True)
+    seen = []
+    monkeypatch.setattr(e, 'run_evaluation', lambda cfg, **kwargs: seen.append((cfg.instruction, cfg.scene, kwargs['track'])))
+    body = call('/open')[1]
+    assert b'id="instruction"' in body and b'id="scene"' in body and b'Write the instruction' in body
+    assert b'id="instruction"' not in call('/fine-tuning')[1]
+    call('/api/start', {'bot': 'frodobot-x', 'track': 'open', 'instruction': '  Drive to the tree and stop next to it. ',
+                        'scene': 'Courtyard'})
+    assert wait_until(lambda: state(call)['phase'] == 'finished')
+    assert seen == [('Drive to the tree and stop next to it.', 'Courtyard', 'open')]
+    assert state(call)['comparison']['instruction'] == 'Drive to the tree and stop next to it.'
+    assert operator.config.instruction == ''  # the typed instruction is per session, not saved in the config
+    call('/api/start', {'bot': 'frodobot-x', 'track': 'fine-tuning', 'instruction': 'ignored'})
+    assert wait_until(lambda: len(seen) == 2 and state(call)['phase'] == 'finished')
+    assert seen[1][0] == '' and seen[1][2] == 'fine-tuning'

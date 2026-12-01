@@ -409,6 +409,57 @@ def test_frodobots_session_mimics_the_sdk_token_and_ride_calls():
     assert calls[-1] == ('POST', '/api/v1/sdk/start_ride', {'bot_slug': 'frodobot_x', 'mission_slug': 'loop'})
 
 
+def test_a_ride_carries_the_robocolosseum_fields_and_a_prompt_ride_needs_no_mission():
+    import httpx
+    from colosseum_client.robots.earth_rover.session import FrodobotsSession, MissionRequired
+    calls, refuse = [], {'on': False}
+    credentials = {'APP_ID': 'app', 'CHANNEL_NAME': 'ride_9876', 'USERID': 42, 'RTC_TOKEN': 'rtc', 'RTM_TOKEN': 'rtm',
+                   'BOT_UID': 'frodobot_x'}
+
+    def handler(request):
+        body = json.loads(request.content or b'{}')
+        calls.append((request.url.path.rsplit('/', 1)[-1], body))
+        if refuse['on'] and request.url.path.endswith('/start_ride') and 'mission_slug' not in body:
+            return httpx.Response(404, json={'error': 'Mission not found'})
+        return httpx.Response(200, json=credentials)
+    fields = {'model': 'gpt-6.2-astra', 'prompt': 'Drive to the tree and stop next to it.', 'run_id': 'rc-1', 'extra': 'x'}
+    session = FrodobotsSession('secret', 'frodobot_x', api_url='https://api.example/api/v1', transport=httpx.MockTransport(handler))
+    assert session.start_ride('', fields).channel == 'ride_9876'
+    assert session.riding and session.prompt_ride and not session.mission_slug
+    session.end_ride()
+    assert calls == [('start_ride', {'bot_slug': 'frodobot_x', 'robocolosseum': {
+                          'model': 'gpt-6.2-astra', 'prompt': 'Drive to the tree and stop next to it.', 'run_id': 'rc-1'}}),
+                     ('end_ride', {'bot_slug': 'frodobot_x'})]
+    assert not session.riding
+    session.end_ride()  # nothing open: no call
+    assert len(calls) == 2
+
+    refuse['on'] = True  # today's backend: a ride needs a mission
+    with pytest.raises(MissionRequired):
+        session.start_ride('', fields)
+    assert not session.riding  # a refused ride changes nothing
+    session.start_ride('plaza', fields)
+    assert calls[-1] == ('start_ride', {'bot_slug': 'frodobot_x', 'mission_slug': 'plaza', 'robocolosseum': {
+        'model': 'gpt-6.2-astra', 'prompt': 'Drive to the tree and stop next to it.', 'run_id': 'rc-1'}})
+    assert session.riding and not session.prompt_ride
+
+
+def test_a_refused_ride_keeps_the_preview_connection():
+    from colosseum_client.robots.earth_rover.frodobots_link import FrodobotsRoverLink
+    from colosseum_client.robots.earth_rover.session import MissionRequired
+    link = FrodobotsRoverLink({'sdk_token': 't', 'bot_slug': 'frodobot_x'}, ['front_image'], (512, 288))
+    torn = []
+    link._teardown_media = lambda: torn.append(True)
+    link.started = True
+
+    def refuse(mission, fields=None):
+        raise MissionRequired('/sdk/start_ride', 404, 'Mission not found')
+    link.session.start_ride = refuse
+    with pytest.raises(MissionRequired):
+        link.start('', robocolosseum={'model': 'm', 'prompt': 'p', 'run_id': 'r'})
+    assert torn == [] and link.started and not link.riding and link.ride_id is None
+
+
 
 def test_link_starts_from_the_task_mission_like_the_sdk(tmp_path):
     robot = rover.EarthRoverMiniPlusRobot(rover_config(tmp_path))
@@ -604,8 +655,9 @@ def test_end_trial_waits_out_the_ride_release_and_retries_the_preview(monkeypatc
             raise RuntimeError('No front camera frame within 15s')
         link.started = True
     monkeypatch.setattr(link, '_open', flaky_open)
-    link.end_trial()
-    assert calls == ['end_ride', ('open', ''), ('open', '')] and link.started
+    link.end_trial(on_ended=lambda: calls.append('ended'))
+    # the ride is reported ended as soon as end_ride returns, before the slower return to the preview
+    assert calls == ['end_ride', 'ended', ('open', ''), ('open', '')] and link.started
 
     def dead_open(mission_slug):
         calls.append(('open', mission_slug))

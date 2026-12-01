@@ -6,9 +6,11 @@ rover's live camera, telemetry, a map, manual drive controls for positioning the
 rover between trials, an abort button and the submitted results. Serves on
 localhost only, like the Earth Rovers SDK dashboard.
 
-On the Open track the page shows an A/B comparison as steps (instruction,
-Trial A, drive back, Trial B, compare, submitted) with each side's model,
-path and result; see docs/earth-rover-open-track.md.
+Each track has its own page: /open runs Open track A/B comparisons as steps
+(instruction, Trial A, drive back, Trial B, compare, submitted) with each
+side's model, path and result; /fine-tuning runs one policy per trial on a
+mission's fixed task. / lets the operator pick one. Both pages take the Router
+and Policy Server URLs pasted by the operator; see docs/earth-rover-open-track.md.
 """
 from __future__ import annotations
 
@@ -17,8 +19,10 @@ import contextlib
 import io
 import json
 import math
+import os
 import queue
 import re
+import secrets
 import sys
 import threading
 import time
@@ -27,14 +31,17 @@ from collections import deque
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import httpx
 
 from . import evaluation
 from .navigation import FRONT_CAMERA, ROVER_TYPE
+from .rover_harness import MODELS, HarnessRun, find, make_harness
+from .rover_harness.base import PAGE_SILENT_S
 from .robot_config import RobotClientConfig
 from .robots.earth_rover import make_link, use_shared_link
+from .robots.earth_rover.session import MissionRequired
 
 STOP_SENTINEL = object()
 MANUAL_HZ = 10
@@ -69,6 +76,7 @@ TRIAL_ENDINGS = (
 PROVIDERS = {'api.openai.com': 'OpenAI', 'api.anthropic.com': 'Anthropic', 'api.x.ai': 'xAI',
              'generativelanguage.googleapis.com': 'Google'}
 PATH_SAMPLE_S = 0.5
+MODEL_CHECK_TTL_S = 600.0  # how often the page re-checks each model's API key and ID
 PATH_MIN_STEP_M = 0.3
 
 
@@ -87,6 +95,68 @@ def metres(a, b):
     lat1, lon1, lat2, lon2 = map(math.radians, (*a, *b))
     h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
     return 6371000 * 2 * math.atan2(math.sqrt(h), math.sqrt(1 - h))
+
+
+def _ws_url(text, default_scheme, what):
+    """A ws:// or wss:// URL from what the operator pasted: a browser address (http/https), a ws URL or a bare host.
+
+    A browser address keeps only its host (the operator may paste a dashboard link); a ws/wss URL keeps its path.
+    """
+    text = (text or '').strip()
+    if '://' not in text:
+        text = f'{default_scheme}://{text}'
+    parts = urlsplit(text)
+    scheme = parts.scheme.lower()
+    websocket = {'https': 'wss', 'wss': 'wss', 'http': 'ws', 'ws': 'ws'}.get(scheme)
+    if websocket is None or not parts.hostname:
+        raise ValueError(f'Not a {what} URL: {text}')
+    path = parts.path.rstrip('/') if scheme in ('ws', 'wss') else ''
+    return urlunsplit((websocket, parts.netloc, path, '', ''))
+
+
+def router_url(text):
+    """The Router's WebSocket URL from a pasted https://, wss:// or bare-host address."""
+    if not (text or '').strip():
+        raise ValueError('Paste the Router URL')
+    return _ws_url(text, 'wss', 'Router')
+
+
+def policy_server_url(text):
+    """The local Policy Server's WebSocket URL, or '' to use remote inference."""
+    return _ws_url(text, 'ws', 'Policy Server') if (text or '').strip() else ''
+
+
+def load_env_file(path):
+    """KEY=VALUE lines from a .env file into os.environ (variables already set win); returns the names loaded.
+
+    The client's .env holds OPENAI_API_KEY, ANTHROPIC_API_KEY, FRODOBOTS_SDK_TOKEN and COLOSSEUM_CLIENT_TOKEN, so
+    robot.yaml only names them (env:OPENAI_API_KEY). Values are never printed.
+    """
+    path = Path(path)
+    if not path.is_file():
+        return []
+    loaded = []
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        name, value = line.removeprefix('export ').split('=', 1)
+        name, value = name.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+            value = value[1:-1]
+        if name and name not in os.environ:
+            os.environ[name] = value
+            loaded.append(name)
+    return loaded
+
+
+def bot_slug(text):
+    """A bot slug as FrodoBots names it: lower case, words joined by '-' ('Hulk Calf_Beam' → 'hulk-calf-beam')."""
+    return re.sub(r'[^a-z0-9]+', '-', str(text or '').strip().lower()).strip('-')
+
+
+def client_token_set(token):
+    return bool(token) and not token.startswith('REPLACE')
 
 
 def new_comparison():
@@ -127,11 +197,12 @@ class ManualDrive(threading.Thread):
 
     def halt(self, timeout=HALT_WAIT_S):
         """A confirmed stop (the rover's receipt), like the SDK's STOP button."""
-        done, outcome = threading.Event(), []
         with self.lock:
             self.command = (0.0, 0.0)
             self.pending = False
-            self._halt = (done, outcome)
+            if self._halt is None:  # a halt already queued (the page's STOP and an AI driver's) serves both
+                self._halt = (threading.Event(), [])
+            done, outcome = self._halt
         self.wake.set()
         return bool(done.wait(timeout) and outcome and outcome[0])
 
@@ -175,6 +246,34 @@ class ManualDrive(threading.Thread):
                 self.error = f'{type(exc).__name__}: {exc}'[:160]
 
 
+class OperatorRover:
+    """The rover as an AI driver (rover_harness.HarnessRun) sees it: the page's preview link for pictures and
+    telemetry, and the page's single drive thread for commands, so nothing else sends to the rover meanwhile."""
+
+    def __init__(self, operator):
+        self.operator = operator
+
+    def frame(self, camera):
+        return self.operator._manual_link().latest_frames().get(camera)
+
+    def telemetry(self):
+        latest = self.operator._manual_link().latest_telemetry()
+        return dict(latest[0]) if latest else None
+
+    def command(self, forward, turn):
+        operator = self.operator
+        operator._manual(operator._manual_link()).set(forward, turn)
+        operator.last_drive = (float(forward), float(turn))
+
+    def halt(self):
+        operator = self.operator
+        operator.last_drive = (0.0, 0.0)
+        manual = operator.manual
+        if manual is None or not manual.is_alive():
+            manual = operator._manual(operator._manual_link())
+        return manual.halt()
+
+
 class Operator:
     """Bridges the evaluation flow's prompts and output to the page."""
 
@@ -203,6 +302,15 @@ class Operator:
         self.session_started = 0.0
         self.comparison = None    # the Open track comparison in progress: answers, sides, paths
         self.sampler = None
+        self.harness_run = None   # an LLM driving the rover from the page (rover_harness), not an evaluation
+        self.ride_thread = None   # the AI drive: start_ride, the model's run, end_ride
+        self.ride = None
+        self.ride_cancel = threading.Event()
+        self.ride_cancel_reason = ''
+        self.verify_keys = False  # check each model's key and ID in the background (off in tests: no network)
+        self.model_checks = {}    # model id -> {'ok', 'error', 'at'}
+        self.checker = None
+        self.page_seen = time.monotonic()  # the page polls /api/state; a run stops when it goes silent
 
     def event(self, text):
         stamp = time.strftime('%H:%M:%S')
@@ -327,6 +435,9 @@ class Operator:
 
     # --- rover connection (the SDK's connect-first step) --------------------
     def connect(self, bot):
+        bot = bot_slug(bot)
+        if not bot:
+            raise ValueError('Enter a bot slug first')
         if self.link is not None or self.link_phase == 'connecting':
             raise RuntimeError('Already connected; disconnect first')
         if self.running():
@@ -358,6 +469,8 @@ class Operator:
     def disconnect(self):
         if self.running():
             raise RuntimeError('Stop the session first')
+        if self.harness_running():
+            raise RuntimeError('Stop the AI drive first; it ends its ride')
         self.release_manual()
         link, self.link = self.link, None
         use_shared_link(None)
@@ -365,6 +478,25 @@ class Operator:
         if link is not None:
             link.close()
             self.event('Disconnected from the rover')
+
+    def endpoints(self):
+        """What the page shows about the Router and the model: URLs, whether a client token is set, the LLM keys offered."""
+        return {'router_url': self.config.url, 'api_url': evaluation.api_url(self.config),
+                'policy_server_url': self.config.policy_server_url, 'client_token': client_token_set(self.config.token),
+                'llm_providers': list(self.config.llm_providers)}
+
+    def set_endpoints(self, router, policy=None):
+        """Point the page at the Router (and Policy Server) the operator pasted, without editing the config file."""
+        if self.running():
+            raise RuntimeError('Stop the session before changing the Router or the Policy Server')
+        changes = {'url': router_url(router), 'api_url': ''}
+        if policy is not None:
+            changes['policy_server_url'] = policy_server_url(policy)
+        self.config = replace(self.config, **changes)  # re-validates: LLM keys need wss:// or a loopback ws://
+        self._router = (0.0, None)
+        self.event(f'Router set to {evaluation.api_url(self.config)}; Policy Server '
+                   f'{self.config.policy_server_url or "none (remote inference)"}')
+        return self.endpoints()
 
     def router_ok(self):
         checked, status = self._router
@@ -456,6 +588,8 @@ class Operator:
             return self.manual
 
     def drive(self, linear, angular):
+        if self.harness_running():
+            raise RuntimeError('An AI driver is moving the rover: press STOP first')
         values = []
         for value in (linear, angular):
             try:
@@ -470,7 +604,11 @@ class Operator:
         self.last_drive = tuple(values)
 
     def halt(self):
-        """The page's STOP: a confirmed stop, or the trial abort while a trial drives the rover."""
+        """The page's STOP: a confirmed stop, or the trial abort while a trial drives the rover. Ends an AI drive."""
+        if self.stop_harness('STOP pressed on the page'):
+            run = self.harness_run
+            if run is None or not run.running():  # opening or ending the ride: the rover is not moving
+                return {'ok': True, 'aborting': True, 'ai': True}
         if self.claimed:
             self.abort_trial()
             return {'ok': True, 'aborting': True}
@@ -495,21 +633,222 @@ class Operator:
         if manual is not None:
             manual.close()
 
+    # --- AI drivers (rover_harness): an LLM moves the rover from the page --------
+    def seen(self):
+        self.page_seen = time.monotonic()
+
+    def page_watching(self):
+        return time.monotonic() - self.page_seen < PAGE_SILENT_S
+
+    def harness_running(self):
+        """An AI drive holds the rover: opening its ride, driving, or ending the ride."""
+        thread = self.ride_thread
+        return thread is not None and thread.is_alive()
+
+    def _ride_set(self, phase, detail='', **extra):
+        with self.lock:
+            self.ride = {**self.ride, 'phase': phase, 'detail': detail, **extra}
+
+    def _ride_mission(self):
+        """The mission for a backend that refuses prompt rides: adapter_config.mission_slug, else the bot's first
+        SDK-enabled mission. The instruction, not the mission's checkpoints, tells the model where to go."""
+        configured = self.config.adapter_config.get('mission_slug')
+        if configured:
+            return configured
+        session = getattr(self.link, 'session', None)
+        if session is None:
+            return 'simulated'  # the simulator has no FrodoBots missions
+        missions = session.missions()
+        if not missions:
+            raise RuntimeError(f'{self.bot} has no SDK-enabled mission to ride on; create one in the FrodoBots admin')
+        return missions[0]['slug']
+
+    def start_harness(self, model_id, instruction):
+        """The Open page's Start: open a ride on the FrodoBots API (start_ride), let the chosen model
+        (rover_harness.MODELS) drive it, and end the ride (end_ride) when the model stops, a limit, or STOP."""
+        spec = find(model_id, MODELS)
+        instruction = instruction.strip()
+        if not instruction:
+            raise ValueError('Write the instruction first')
+        if not spec.key_set():
+            raise RuntimeError(f'{spec.env_key} is empty: add it to the client .env and restart the page')
+        if self.harness_running():
+            raise RuntimeError('An AI drive is already running')
+        if self.running():
+            raise RuntimeError('A Router session is running; stop it first')
+        link = self._manual_link()  # connected, and no trial holds the link
+        self.seen()
+        self.ride_cancel.clear()
+        self.ride_cancel_reason = ''
+        self.harness_run = None
+        with self.lock:
+            self.ride = {'phase': 'starting', 'detail': 'Finding the mission to ride on', 'model': spec.id,
+                         'label': spec.label, 'instruction': instruction, 'mission': None, 'error': '',
+                         'started': time.time()}
+        self.ride_thread = threading.Thread(target=self._ride_worker, args=(link, spec, instruction),
+                                            name='colosseum-ai-ride', daemon=True)
+        self.ride_thread.start()
+        self.event(f'AI drive: {spec.label} — "{instruction[:80]}"')
+        return dict(self.ride)
+
+    def _ride_worker(self, link, spec, instruction):
+        """start_ride with the RoboColosseum fields (a prompt ride, no mission), the model's run, then end_ride.
+
+        A backend that still needs a mission answers "Mission not found": the ride is then opened on a mission,
+        still carrying the fields. The FrodoBots recording covers exactly start_ride to end_ride."""
+        error = ''
+        run_id = time.strftime('rc-%Y%m%d-%H%M%S-') + secrets.token_hex(2)
+        fields = {'model': spec.model, 'prompt': instruction, 'run_id': run_id}
+        try:
+            # A key or model that does not work must not open (and record) a ride that ends at once.
+            self._ride_set('starting', f'Checking {spec.label} and {spec.env_key}', run_id=run_id)
+            harness = make_harness(spec)
+            try:
+                harness.check()
+            except Exception as exc:
+                self.model_checks[spec.id] = {'ok': False, 'error': str(exc)[:300], 'at': time.monotonic()}
+                raise RuntimeError(f'{exc} No ride was opened.') from exc
+            self.model_checks[spec.id] = {'ok': True, 'error': '', 'at': time.monotonic()}
+            if self.ride_cancel.is_set():
+                raise RuntimeError(self.ride_cancel_reason or 'Stopped before the ride opened')
+            self._ride_set('starting', 'Opening the ride (start_ride)', run_id=run_id)
+            self.release_manual()  # nothing else sends while the link moves to the ride's channel
+            mission = None
+            try:
+                link.start('', robocolosseum=fields)
+            except MissionRequired:
+                mission = self._ride_mission()
+                self._ride_set('starting', f'This FrodoBots API still needs a mission: opening the ride on {mission}',
+                               run_id=run_id, mission=mission)
+                link.start(mission, robocolosseum=fields)
+            ride_id = getattr(link, 'ride_id', None)
+            self._ride_set('starting', 'Ride open', mission=mission, ride_id=ride_id)
+            self.event(f'Ride {ride_id or "?"} started' + (f' on {mission}' if mission else ' (prompt ride)') +
+                       f' · run {run_id}')
+            run = HarnessRun(harness, OperatorRover(self), instruction, alive=self.page_watching)
+            self.harness_run = run
+            if self.ride_cancel.is_set():
+                run.stop(self.ride_cancel_reason or 'Stopped before the model started')
+            self._ride_set('driving', f'{spec.label} is driving')
+            run.start()
+            run.join()
+        except Exception as exc:
+            error = f'{type(exc).__name__}: {exc}'[:300]
+            self.event(f'AI drive failed: {error}')
+        finally:
+            if getattr(link, 'riding', False) or getattr(link, 'mission_slug', None):
+                self._ride_set('ending', 'Stopping the rover and ending the ride (end_ride)', error=error)
+                self.release_manual()
+                ride_id = getattr(link, 'ride_id', None)
+
+                def ended():  # the ride and its recording are closed; the camera preview comes back after this
+                    self._ride_set('reconnecting', 'Ride ended on FrodoBots; reconnecting the camera preview',
+                                   error=error)
+                    self.event(f'Ride {ride_id or "?"} ended (end_ride, recording off)')
+                try:
+                    link.end_trial(on_ended=ended)  # confirmed stop, end_ride, back to the preview
+                    self.event('Camera preview back')
+                except Exception as exc:
+                    error = error or f'Ending the ride failed: {type(exc).__name__}: {exc}'[:300]
+                    self.event(error)
+            run = self.harness_run
+            detail = run.note if run is not None and run.outcome else ''
+            self._ride_set('error' if error else 'ended', detail, error=error, ended=time.time())
+            self._save_drive(spec, run)
+
+    def _save_drive(self, spec, run):
+        """A local record per AI drive, keyed by run_id: the ride, the model, the prompt and every step."""
+        with self.lock:
+            ride = dict(self.ride)
+        record = {'run_id': ride.get('run_id'), 'ride_id': ride.get('ride_id'), 'bot': self.bot,
+                  'mission': ride.get('mission'), 'model_id': spec.id, 'model': spec.model, 'provider': spec.provider,
+                  'prompt': ride.get('instruction'), 'started': ride.get('started'), 'ended': ride.get('ended'),
+                  'phase': ride.get('phase'), 'error': ride.get('error')}
+        if run is not None:
+            snapshot = run.snapshot()
+            record.update({key: snapshot[key] for key in ('outcome', 'note', 'step', 'elapsed_s', 'usage')})
+            record['log'] = list(run.log)
+        try:
+            folder = Path(self.config.evaluation_dir) / 'ai-drives'
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f'{record["run_id"]}.json'
+            path.write_text(json.dumps(record, indent=2, default=str))
+            self._ride_set(ride['phase'], ride.get('detail', ''), record=str(path))
+        except OSError as exc:
+            self.event(f'AI drive record not saved: {type(exc).__name__}: {exc}'[:200])
+
+    def stop_harness(self, reason='Stopped by the operator'):
+        if not self.harness_running():
+            return False
+        with self.lock:
+            ending = (self.ride or {}).get('phase') in ('ending', 'reconnecting')
+        if ending:
+            return True  # the rover is already stopped; end_ride is running or done
+        self.ride_cancel_reason = reason
+        self.ride_cancel.set()
+        run = self.harness_run
+        if run is not None:
+            run.stop(reason)
+        self.event(f'AI drive stopped: {reason}')
+        return True
+
+    def _check_models(self, specs):
+        for spec in specs:
+            try:
+                make_harness(spec).check()
+                result = {'ok': True, 'error': ''}
+            except Exception as exc:
+                result = {'ok': False, 'error': str(exc)[:300]}
+            self.model_checks[spec.id] = {**result, 'at': time.monotonic()}
+
+    def model_check(self, spec):
+        """Whether the model's key works and the model exists: checked in the background, again every 10 minutes."""
+        if not spec.key_set():
+            return None
+        if self.verify_keys:
+            stale = [other for other in MODELS if other.key_set() and (
+                other.id not in self.model_checks or time.monotonic() - self.model_checks[other.id]['at'] > MODEL_CHECK_TTL_S)]
+            if stale and (self.checker is None or not self.checker.is_alive()):
+                self.checker = threading.Thread(target=self._check_models, args=(stale,), name='colosseum-key-check',
+                                                daemon=True)
+                self.checker.start()
+        found = self.model_checks.get(spec.id)
+        return {'ok': found['ok'], 'error': found['error']} if found else None
+
+    def harness_state(self):
+        run = self.harness_run
+        with self.lock:
+            ride = dict(self.ride) if self.ride else None
+        return {'drivers': [{**spec.info(), 'check': self.model_check(spec)} for spec in MODELS],
+                'active': self.harness_running(), 'ride': ride, 'run': run.snapshot() if run is not None else None}
+
+    def harness_picture(self):
+        run = self.harness_run
+        return run.picture_jpeg() if run is not None else None
+
     # --- session lifecycle --------------------------------------------------
     def running(self):
         return self.thread is not None and self.thread.is_alive()
 
-    def start(self, *, bot='', mission='', checkpoint='', track='', execute=True):
+    def start(self, *, bot='', mission='', checkpoint='', track='', execute=True, instruction='', scene=''):
+        """Start the evaluation flow. On the Open track an instruction (and scene) typed on the page are passed in
+        the config, so the flow sends them to the Router without asking; left empty, the flow asks for them."""
         if self.running():
             raise RuntimeError('A session is already running')
-        if self.link is not None and bot and bot != self.bot:
+        if self.harness_running():
+            raise RuntimeError('An AI driver is moving the rover: stop it before starting a session')
+        if track and track not in TRACK_PAGES:
+            raise ValueError(f'Unknown track {track!r}; use open or fine-tuning')
+        if not client_token_set(self.config.token):
+            raise RuntimeError('No client token: set token in the robot YAML or COLOSSEUM_CLIENT_TOKEN in the .env')
+        if self.link is not None and bot and bot_slug(bot) != self.bot:
             raise RuntimeError(f'Connected to {self.bot}; disconnect before using another rover')
         self._router = (0.0, None)
         if not self.router_ok():
             raise RuntimeError(f'Router {evaluation.api_url(self.config)} is not reachable: start it '
                                '(start-router.sh) or fix router_url / api_url in the config')
         settings = dict(self.config.adapter_config)
-        bot = bot or self.bot
+        bot = bot_slug(bot) or self.bot
         if bot:
             settings['bot_slug'] = bot
         if mission:
@@ -520,7 +859,11 @@ class Operator:
             settings['checkpoint'] = int(checkpoint)
         else:
             settings.pop('checkpoint', None)
-        config = replace(self.config, adapter_config=settings)
+        instruction, scene = (instruction or '').strip(), (scene or '').strip()
+        if (track or self.config.track) != 'open':
+            instruction, scene = '', ''  # the Fine-tune track's task comes from the Router
+        config = replace(self.config, adapter_config=settings, instruction=instruction,
+                         **({'scene': scene} if scene else {}))
         self.error = ''
         self.log.clear()
         self.phase = 'running'
@@ -528,6 +871,8 @@ class Operator:
             self.session_track = track or self.config.track
             self.session_started = time.time()
             self.comparison = new_comparison() if self.session_track == 'open' else None
+            if self.comparison is not None:
+                self.comparison.update(instruction=instruction, scene=config.scene)
         evaluation.INTERRUPT.clear()
         evaluation.STOP.clear()
         evaluation.ask = self.ask
@@ -693,9 +1038,11 @@ class Operator:
                 'drive': list(self.last_drive), 'drive_error': manual.error if manual is not None else '',
                 'goal': robot.goal if robot is not None else None,
                 'link_live': link is not None, 'diagnostics': self.diagnostics(), 'events': list(self.events)[-30:],
-                'session_track': self.session_track, 'comparison': self.comparison_state()}
+                'session_track': self.session_track, 'comparison': self.comparison_state(),
+                'endpoints': self.endpoints(), 'harness': self.harness_state()}
 
     def missions(self, bot):
+        bot = bot_slug(bot)
         settings = {**self.config.adapter_config, 'bot_slug': bot}
         session = getattr(self.link, 'session', None) if self.link is not None and bot == self.bot else None
         owned = session is None
@@ -717,19 +1064,69 @@ class Operator:
                 session.close()
 
 
+# One page per track, in the RoboColosseum site's idiom: a large title with the track as its subtitle, a one-line
+# lede, and the Open / Fine-tune switch underlined in orange (robo-colosseum src/styles/boards.css).
+TRACK_PAGES = {
+    'open': {
+        'title': 'Open track', 'tag': 'Evaluator-written · A/B',
+        'lede': 'Write the instruction on the spot, such as “Drive to the tree and stop next to it”, pick the model, '
+                'connect the rover and press Start: the model drives a ride one short move at a time while you watch.',
+        'start': 'Start Open session',
+        'policy_placeholder': 'ws://127.0.0.1:8010',
+        'policy_hint': 'Only for Router evaluations: the local Policy Server that runs the A/B models. The OpenAI '
+                       'and Anthropic keys stay in this computer’s .env; the Router only learns which providers it '
+                       'can serve.',
+    },
+    'fine-tuning': {
+        'title': 'Fine-tune track', 'tag': 'Fixed tasks · one policy per trial',
+        'lede': 'Each model was fine-tuned for a fixed route of a FrodoBots mission. Pick the mission and the '
+                'destination checkpoint; the Router assigns one policy per trial and you score it on the 0–4 '
+                'navigation rubric.',
+        'start': 'Start Fine-tune session',
+        'policy_placeholder': 'empty: remote inference',
+        'policy_hint': 'Leave the Policy Server empty for remote inference: the Router runs the fine-tuned policy. '
+                       'Paste a local Policy Server URL only to run the models on this computer.',
+    },
+}
+
+THEME = r"""
+:root{--bg:#f1f1f1;--card:#fafafa;--ink:#313131;--ink-hi:#1c1c1c;--muted:#6e6e6e;--line:rgba(157,157,157,.55);--line-2:#9d9d9d;
+--accent:#ff6200;--accent-tint:rgba(255,98,0,.12);--ok:#285f30;--bad:#9e1f19;--warn:#7a4f00;--pad:#e9e9e9;--teal:#00b8c4;--green:#18b100;
+--sans:"Zalando Sans",system-ui,-apple-system,"Segoe UI",sans-serif;--mono:"Kode Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+*{box-sizing:border-box}[hidden]{display:none !important}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 var(--sans)}
+a{color:inherit}
+.top{padding:14px 24px;border-bottom:1px solid var(--line-2);display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
+.brand{display:flex;align-items:baseline;gap:12px;text-decoration:none}.brand b{font:700 16px/1 var(--mono);text-transform:uppercase;letter-spacing:-.02em;color:var(--ink-hi)}
+.brand span{font:500 14px/1 var(--sans);color:var(--muted)}.top .phase{font:500 13px/1 var(--mono);color:var(--muted)}
+.head-wrap{max-width:1400px;margin:0 auto;padding:28px 24px 0;display:grid;gap:18px}
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;flex-wrap:wrap}
+.page-head h1{margin:0;font:700 clamp(34px,3.6vw,60px)/1 var(--sans);letter-spacing:-.05em;color:var(--ink-hi)}
+.page-head .h1-sub{color:var(--muted);font-weight:500}
+.page-head .lede{margin:14px 0 0;max-width:62ch;font:500 clamp(16px,1.2vw,19px)/1.35 var(--sans)}
+.live-tag{display:inline-flex;align-items:center;gap:10px;font:700 14px/18px var(--mono);text-transform:uppercase;color:var(--ink-hi);white-space:nowrap}
+.live-tag i{width:12px;height:12px;background:var(--line-2)}.live-tag.on i{background:var(--green)}
+.track-row{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.track-switch{display:inline-flex;border-bottom:1px solid var(--line-2)}
+.track-btn{display:inline-flex;align-items:center;gap:10px;padding:8px 20px 10px 0;margin-bottom:-1px;border-bottom:2px solid transparent;color:var(--ink-hi);text-decoration:none}
+.track-btn+.track-btn{padding-left:20px}.track-btn b{display:block;font:700 14px/18px var(--mono);text-transform:uppercase;letter-spacing:-.02em}
+.track-btn small{display:block;font:500 13px/1.3 var(--sans);color:var(--muted)}.track-btn:hover,.track-btn.on{color:var(--accent)}.track-btn.on{border-bottom-color:var(--accent)}
+input[type=range],input[type=checkbox]{accent-color:var(--accent)}
+.instruction{display:grid;gap:8px;padding:12px;border:2px solid var(--accent);background:var(--accent-tint)}
+.instruction h3{margin:0;color:var(--ink-hi)}.instruction textarea{font-size:16px}
+.notice{padding:8px 12px;border:1px solid var(--warn);background:rgba(122,79,0,.08);color:var(--warn);font-size:14px}
+"""
+
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RoboColosseum Rover Operator</title>
+<title>{{TITLE}} · RoboColosseum Rover Operator</title>
 <link rel="stylesheet" href="/static/leaflet/leaflet.css">
 <style>
-:root{--bg:#f4f6f3;--card:#fff;--ink:#17201b;--muted:#5d6a63;--line:#d9e0db;--accent:#2a5fb0;--ok:#1f6f44;--bad:#a8251d;--warn:#8a5300;--pad:#eef1ee}
-*{box-sizing:border-box}[hidden]{display:none !important}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,"Segoe UI",Inter,system-ui,sans-serif}
-header{padding:18px 24px;border-bottom:1px solid var(--line);background:var(--card);display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
-header h1{font-size:18px;margin:0}header .phase{font-family:ui-monospace,Menlo,monospace;font-size:13px;color:var(--muted)}
+{{THEME}}
 main{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;padding:16px 24px;max-width:1400px;margin:0 auto}
 @media(max-width:900px){main{grid-template-columns:minmax(0,1fr)}}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;display:grid;gap:10px;min-width:0;align-content:start}
-.card h2{font-size:14px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:16px;display:grid;gap:10px;min-width:0;align-content:start}
+.card h2{font:700 13px/18px var(--mono);letter-spacing:0;text-transform:uppercase;color:var(--ink-hi);margin:0}
+.card h3{font:700 12px/16px var(--mono);text-transform:uppercase;color:var(--muted);margin:6px 0 0}
 .card .head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
 label{display:grid;gap:4px;font-size:13px;color:var(--muted)}input,select{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink)}
 label.inline{display:flex;align-items:center;gap:6px}label.inline input{padding:0}
@@ -737,9 +1134,10 @@ label.inline{display:flex;align-items:center;gap:6px}label.inline input{padding:
 button{font:inherit;padding:9px 14px;border-radius:6px;border:1px solid var(--line);background:#fff;color:var(--ink);cursor:pointer}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button.danger{background:var(--bad);border-color:var(--bad);color:#fff}
 button:disabled{opacity:.5;cursor:default}button.on{border-color:var(--warn);color:var(--warn);background:#fff6e5}
-.prompt{border:2px solid var(--accent);background:#eef3fb;grid-column:1/-1}.prompt .q{font-weight:600}.choices{display:flex;gap:8px;flex-wrap:wrap}
+.prompt{border:2px solid var(--accent);background:var(--accent-tint);grid-column:1/-1}.prompt .q{font-weight:600}.choices{display:flex;gap:8px;flex-wrap:wrap}
 .stage{position:relative}.player{position:relative;background:#1a211d;border-radius:8px;overflow:hidden;aspect-ratio:16/9}.player>div{width:100%;height:100%}
 .placeholder{position:absolute;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;background:#1a211d;color:#cbd6df;text-align:center;padding:0 24px}
+.placeholder.action{cursor:pointer;text-decoration:underline;text-underline-offset:3px}
 .pip{position:absolute;right:12px;bottom:12px;width:30%;border:2px solid #fff;z-index:6;box-shadow:0 2px 8px rgba(0,0,0,.5)}
 img.cam{display:block;width:100%;aspect-ratio:16/9;background:#1a211d;border-radius:8px;object-fit:contain}
 table{border-collapse:collapse;width:100%;font-size:13px}td,th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:500}
@@ -757,7 +1155,7 @@ pre.log{margin:0;max-height:280px;overflow:auto;font:12px/1.5 ui-monospace,Menlo
 .dpad{display:grid;grid-template-columns:repeat(3,54px);grid-template-rows:repeat(3,54px);gap:6px;grid-template-areas:". up ." "left stop right" ". down ."}
 .pad{border:1px solid var(--line);border-radius:10px;background:var(--pad);font-size:18px;touch-action:none;user-select:none;-webkit-user-select:none;padding:0}
 .pad[data-dir=forward]{grid-area:up}.pad[data-dir=left]{grid-area:left}.pad[data-dir=right]{grid-area:right}.pad[data-dir=back]{grid-area:down}
-.pad.active{background:#dbe6f8;border-color:var(--accent);color:var(--accent)}
+.pad.active{background:var(--accent-tint);border-color:var(--accent);color:var(--accent)}
 .pad-stop{grid-area:stop;font-size:11px;font-weight:700;letter-spacing:.08em;color:var(--bad);border-color:#e3b3af}.pad-stop:not(:disabled):hover{background:#fbe9e7}
 .driveSide{display:grid;gap:8px;flex:1 1 200px;min-width:0}.driveSide input[type=range]{padding:0;width:100%}
 #driveStatus{font-size:13px;min-height:20px}
@@ -784,27 +1182,59 @@ textarea{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radiu
 .figures{display:flex;gap:18px;flex-wrap:wrap;align-items:baseline}.figures div{display:grid}.figures small{color:var(--muted)}
 .start-marker{width:16px;height:16px;border-radius:50%;background:var(--A);border:3px solid #fff;box-shadow:0 0 0 2px var(--A)}
 @media(max-width:900px){.rubric{grid-template-columns:1fr 1fr}.vs{grid-template-columns:minmax(0,1fr)}.pref{grid-template-columns:minmax(0,1fr)}}
-</style></head><body>
-<header><div><h1>RoboColosseum · Earth Rover operator</h1><div class="phase" id="phase">idle</div></div>
-<div class="row"><button id="abort" class="danger" disabled>Abort trial</button><button id="stop" disabled>Stop session</button></div></header>
+/* Open page steps: 1 instruction · 2 model · 3 rover · 4 Start */
+.flow{list-style:none;margin:0;padding:0;display:grid;gap:12px}
+.step{border:1px solid var(--line);background:#fff;padding:14px;display:grid;gap:10px}
+.step.current{border:2px solid var(--accent);padding:13px}.step.done{border-color:var(--ok)}
+.step-head{display:flex;align-items:center;gap:10px}.step-head h3{margin:0;font:700 14px/18px var(--mono);text-transform:uppercase;color:var(--ink-hi)}
+.step-head .num{flex:none;width:26px;height:26px;display:inline-grid;place-items:center;background:var(--line-2);color:#fff;font:700 13px/1 var(--mono)}
+.step.current .num{background:var(--accent)}.step.done .num{background:var(--ok)}
+.step-head .tick{margin-left:auto;font:600 13px/1 var(--sans);color:var(--ok)}
+.models{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px}
+.model-opt{display:grid;gap:4px;text-align:left;padding:10px 12px;border:1px solid var(--line-2);border-radius:0;background:#fff}
+.model-opt.sel{outline:2px solid var(--accent);outline-offset:-2px;background:var(--accent-tint)}
+.model-opt b{font:700 14px/18px var(--mono);text-transform:uppercase;color:var(--ink-hi)}.model-opt small{color:var(--muted)}
+.model-opt small.ok{color:var(--ok)}.model-opt small.err{color:var(--bad)}.model-opt .keyline{overflow-wrap:anywhere}
+#rideStatus{font-size:15px}.router-eval summary{cursor:pointer;display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}
+.router-eval summary h2{display:inline}.router-eval[open] summary{margin-bottom:10px}.router-eval .inner{display:grid;gap:10px}
+/* AI drivers: one model at a time moves the rover (rover_harness) */
+.ai{grid-column:1/-1;border:2px solid var(--accent)}.ai p{margin:0}
+.drivers{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+.driver{border:1px solid var(--line-2);background:#fff;padding:14px;display:grid;gap:10px;align-content:start}
+.driver.on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);background:var(--accent-tint)}
+.driver b{font:700 15px/1.2 var(--mono);text-transform:uppercase;color:var(--ink-hi)}.driver small{color:var(--muted)}
+.aiNow{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:16px;align-items:start}
+.aiNow figure{margin:0;display:grid;gap:4px}.aiNow figure small{color:var(--muted)}
+.aiNow img{display:block;width:100%;aspect-ratio:16/9;object-fit:contain;background:#1a211d;border-radius:8px}
+.aiFacts{display:grid;gap:10px;align-content:start}.aiHead{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.aiHead b{font:700 14px/18px var(--mono);text-transform:uppercase;color:var(--ink-hi)}
+.chip.live{background:var(--accent);color:#fff}.chip.good{background:#dfeee5;color:var(--ok)}.chip.badc{background:#f6dedb;color:var(--bad)}
+.aiLog{margin:0;padding:0;list-style:none;display:grid;gap:6px;max-height:360px;overflow:auto}
+.aiLog li{display:grid;grid-template-columns:170px minmax(0,1fr);gap:2px 12px;padding:8px 10px;border:1px solid var(--line);background:#fff;font-size:14px}
+.aiLog .tag{font:700 12px/18px var(--mono);text-transform:uppercase;color:var(--ink-hi)}.aiLog .meta{font:12px/18px var(--mono);color:var(--muted)}
+.aiLog .args{font:12px/18px var(--mono);color:var(--ink)}.aiLog li.reject .tag,.aiLog li.error .tag{color:var(--bad)}.aiLog li.end .tag{color:var(--ok)}
+@media(max-width:900px){.aiNow{grid-template-columns:minmax(0,1fr)}.aiLog li{grid-template-columns:minmax(0,1fr)}}
+</style></head><body data-track="{{TRACK}}">
+<header class="top"><a class="brand" href="/"><b>RoboColosseum</b><span>Earth Rover operator</span></a>
+<div class="row"><span class="phase" id="phase">idle</span><button id="abort" class="danger" disabled>Abort trial</button><button id="stop" disabled>Stop session</button></div></header>
+<div class="head-wrap">
+<section class="page-head"><div><h1>Earth Rover Mini+<span class="h1-sub"> · {{TITLE}}</span></h1><p class="lede">{{LEDE}}</p></div>
+<span class="live-tag" id="liveTag"><i></i><span id="liveBot">No rover</span></span></section>
+<div class="track-row"><nav class="track-switch" aria-label="Track">
+<a class="track-btn{{OPEN_ON}}" href="/open"{{OPEN_CURRENT}}><span><b>Open track</b><small>{{OPEN_TAG}}</small></span></a>
+<a class="track-btn{{FINE_ON}}" href="/fine-tuning"{{FINE_CURRENT}}><span><b>Fine-tune track</b><small>{{FINE_TAG}}</small></span></a></nav>
+<div class="notice" id="trackNotice" hidden></div></div></div>
 <main>
 <section class="card ab" id="abCard" hidden><div class="head"><h2>Open track comparison</h2><div class="steps" id="abSteps"></div></div>
 <div class="abBody" id="abBody"></div></section>
 
-<section class="card" id="connect"><h2>1 · Robot and mission</h2>
-<div class="row"><label>Bot slug<input id="bot" placeholder="link-node-inert"></label><button id="connectBtn" class="primary">Connect</button><button id="disconnectBtn" hidden>Disconnect</button><button id="list">List missions</button></div>
-<div id="status" class="muted"></div>
-<div class="row"><label>Mission<select id="mission"><option value="">— choose after listing —</option></select></label>
-<label>Destination checkpoint<select id="checkpoint"><option value="">last</option></select></label></div>
-<div class="row"><label>Track<select id="track"><option value="fine-tuning">Fine-tuning (one policy per trial)</option><option value="open">Open (A/B pair)</option></select></label>
-<label>Rover motion<select id="execute"><option value="1">Execute actions</option><option value="0">Observe only (no motion)</option></select></label>
-<button id="start" class="primary">Start session</button></div>
-<div id="missionInfo" class="muted"></div></section>
+{{SETUP}}
 
-<section class="card"><div class="head"><h2>Live rover</h2><div class="row"><span class="muted" id="videoState"></span><button id="audio" disabled>Unmute audio</button></div></div>
+<section class="card"><div class="head"><h2>Live rover</h2><div class="row"><span class="muted" id="videoState"></span><button id="videoRetry" hidden>Reconnect video</button><button id="audio" disabled>Unmute audio</button></div></div>
 <div class="stage"><div class="player" id="front-player"><div class="placeholder" id="front-placeholder">Not connected.</div></div><div class="player pip" id="rear-player" hidden></div>
 <img class="cam" id="cam" alt="front camera (snapshot fallback)" hidden></div>
 <div id="telemetry" class="muted">Not connected.</div></section>
+{{AI_RUN}}
 
 <section class="card"><div class="head"><h2>Map</h2><div class="row"><label class="inline"><input type="checkbox" id="follow" checked> Follow rover</label><button id="clearTrail">Clear trail</button></div></div>
 <div id="map"></div><div id="mapInfo" class="muted">Waiting for a GPS fix…</div></section>
@@ -829,12 +1259,116 @@ textarea{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radiu
 <section class="card"><h2>Results</h2><div id="results" class="muted">No results yet.</div><div class="muted">Router: <a id="admin" href="#" target="_blank">admin overview</a> · <a id="review" href="#" target="_blank">fine-tuning review API</a></div></section>
 
 <section class="card" style="grid-column:1/-1"><h2>Session log</h2><pre class="log" id="log"></pre><div class="err" id="error"></div></section>
+{{ROUTER_EVAL}}
 </main>
 <script src="/static/leaflet/leaflet.js"></script>
 <script src="/static/vendor/AgoraRTC_N-4.24.2.js"></script>
 <script src="/static/operator.js"></script>
 </body></html>
 """
+
+
+LANDING = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RoboColosseum Rover Operator</title><style>{{THEME}}
+.choices{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;max-width:1400px;margin:0 auto;padding:24px}
+@media(max-width:760px){.choices{grid-template-columns:minmax(0,1fr)}}
+.choice{display:grid;gap:10px;padding:22px;border:1px solid var(--line-2);background:var(--card);text-decoration:none;align-content:start}
+.choice:hover{border-color:var(--accent)}.choice b{font:700 18px/22px var(--mono);text-transform:uppercase;color:var(--ink-hi)}
+.choice small{font:500 13px/1.3 var(--sans);color:var(--muted)}.choice p{margin:0}.choice span{color:var(--accent);font-weight:600}
+</style></head><body>
+<header class="top"><a class="brand" href="/"><b>RoboColosseum</b><span>Earth Rover operator</span></a></header>
+<div class="head-wrap"><section class="page-head"><div><h1>Earth Rover Mini+<span class="h1-sub"> · operator</span></h1>
+<p class="lede">Pick the track to run. Each one has its own page; both connect to the same rover from this computer.</p></div></section></div>
+<div class="choices">
+<a class="choice" href="/open"><b>Open track</b><small>{{OPEN_TAG}}</small><p>{{OPEN_LEDE}}</p><span>Open /open →</span></a>
+<a class="choice" href="/fine-tuning"><b>Fine-tune track</b><small>{{FINE_TAG}}</small><p>{{FINE_LEDE}}</p><span>Open /fine-tuning →</span></a>
+</div></body></html>
+"""
+
+
+
+
+# The Open page: four steps (instruction, model, rover, Start) beside the live camera. Start opens a FrodoBots ride
+# and hands it to the chosen model (rover_harness); the Router's A/B evaluation sits folded at the bottom.
+OPEN_SETUP = r"""<section class="card" id="connect"><div class="head"><h2>Run a model on the rover</h2><span class="chip">Local test drive · not an evaluation</span></div>
+<ol class="flow">
+<li class="step" id="step1"><div class="step-head"><span class="num">1</span><h3>Write the instruction</h3><span class="tick"></span></div>
+<label>What should the rover do? (English)<textarea id="instruction" rows="3" placeholder="Drive to the tree on the left and stop next to it."></textarea></label>
+<div class="sugg" id="instructionSugg"></div></li>
+<li class="step" id="step2"><div class="step-head"><span class="num">2</span><h3>Pick the model</h3><span class="tick"></span></div>
+<div class="models" id="models" role="radiogroup" aria-label="Model"></div></li>
+<li class="step" id="step3"><div class="step-head"><span class="num">3</span><h3>Connect the rover</h3><span class="tick"></span></div>
+<div class="row"><label>Bot slug<input id="bot" placeholder="uv-hoth-tau"></label><button id="connectBtn" class="primary">Connect</button><button id="disconnectBtn" hidden>Disconnect</button></div>
+<div id="status" class="muted"></div></li>
+<li class="step" id="step4"><div class="step-head"><span class="num">4</span><h3>Start</h3><span class="tick"></span></div>
+<div class="row"><button id="rideStart" class="primary big">Start</button><button id="rideStop" class="danger big" hidden>Stop and end ride</button></div>
+<div id="rideStatus" class="muted"></div></li>
+</ol>
+<div hidden><button id="list">List missions</button><select id="mission"><option value=""></option></select><select id="checkpoint"><option value="">last</option></select>
+<input type="hidden" id="track" value="open"><input type="hidden" id="execute" value="1"></div></section>"""
+
+AI_RUN = r"""<section class="card ai" id="aiCard" hidden><div class="head"><h2>Model run</h2><span class="muted" id="aiRide"></span></div>
+<div class="aiNow"><figure><img id="aiPicture" alt="The last picture the model got"><small>The last picture the model got</small></figure>
+<div class="aiFacts"><div class="aiHead"><b id="aiLabel"></b><span class="chip" id="aiState"></span></div>
+<div class="lead" id="aiDetail"></div><div class="figures" id="aiFigures"></div>
+<div class="muted" id="aiInstruction"></div><div><button id="aiStop" class="danger">Stop and end ride</button></div></div></div>
+<h3>Steps</h3><ol class="aiLog" id="aiLog"></ol></section>"""
+
+ROUTER_EVAL = r"""<section class="card" style="grid-column:1/-1"><details class="router-eval"><summary><h2>Router evaluation (A/B)</h2>
+<span class="muted">Official Open track comparisons: the Router picks two models, a local Policy Server runs them, you score both. Needs the client token.</span></summary>
+<div class="inner"><div class="row"><label>Router URL<input id="routerUrl" placeholder="https://robocolosseum-api.onrender.com" spellcheck="false" autocomplete="off"></label></div>
+<div class="row"><label>Policy Server<input id="policyUrl" placeholder="{{POLICY_PLACEHOLDER}}" spellcheck="false" autocomplete="off"></label><button id="applyEndpoints">Apply</button></div>
+<div id="endpointInfo" class="muted"></div><div class="muted"><small>{{POLICY_HINT}}</small></div>
+<label>Scene<input id="scene" placeholder="Plaza, paved, pedestrians, planters with kerbs" spellcheck="false"></label>
+<div class="muted">Uses the instruction from step 1 and the rover from step 3.</div>
+<div class="row"><button id="start" class="primary">{{START}}</button></div><div id="missionInfo" class="muted"></div></div></details></section>"""
+
+FINE_SETUP = r"""<section class="card" id="connect"><h2>1 · Router, model and rover</h2>
+<h3>Router and model</h3>
+<div class="row"><label>Router URL<input id="routerUrl" placeholder="https://robocolosseum-api.onrender.com" spellcheck="false" autocomplete="off"></label></div>
+<div class="row"><label>Policy Server (the model)<input id="policyUrl" placeholder="{{POLICY_PLACEHOLDER}}" spellcheck="false" autocomplete="off"></label><button id="applyEndpoints">Apply</button></div>
+<div id="endpointInfo" class="muted"></div><div class="muted"><small>{{POLICY_HINT}}</small></div>
+<h3>Rover</h3>
+<div class="row"><label>Bot slug<input id="bot" placeholder="link-node-inert"></label><button id="connectBtn" class="primary">Connect</button><button id="disconnectBtn" hidden>Disconnect</button><button id="list">List missions</button></div>
+<div id="status" class="muted"></div>
+<div class="row"><label>Mission<select id="mission"><option value="">— choose after listing —</option></select></label>
+<label>Destination checkpoint<select id="checkpoint"><option value="">last</option></select></label></div>
+<div class="row"><input type="hidden" id="track" value="{{TRACK}}">
+<input type="hidden" id="execute" value="1">
+<button id="start" class="primary">{{START}}</button></div>
+<div id="missionInfo" class="muted"></div></section>
+"""
+
+
+def render_page(track):
+    """The operator page for one track: its title, lede and start button, the track switch, and the page's track."""
+    info = TRACK_PAGES[track]
+    open_page = track == 'open'
+    values = {'SETUP': OPEN_SETUP if open_page else FINE_SETUP, 'AI_RUN': AI_RUN if open_page else '',
+              'ROUTER_EVAL': ROUTER_EVAL if open_page else '', 'THEME': THEME, 'TRACK': track, 'TITLE': info['title'], 'LEDE': info['lede'], 'START': info['start'],
+              'POLICY_PLACEHOLDER': info['policy_placeholder'], 'POLICY_HINT': info['policy_hint'],
+              'OPEN_TAG': TRACK_PAGES['open']['tag'], 'FINE_TAG': TRACK_PAGES['fine-tuning']['tag'],
+              'OPEN_ON': ' on' if track == 'open' else '', 'FINE_ON': ' on' if track == 'fine-tuning' else '',
+              'OPEN_CURRENT': ' aria-current="page"' if track == 'open' else '',
+              'FINE_CURRENT': ' aria-current="page"' if track == 'fine-tuning' else ''}
+    html = PAGE
+    for name, value in values.items():
+        html = html.replace('{{' + name + '}}', value)
+    return html
+
+
+def render_landing():
+    html = LANDING
+    for name, value in {'THEME': THEME, 'OPEN_TAG': TRACK_PAGES['open']['tag'], 'FINE_TAG': TRACK_PAGES['fine-tuning']['tag'],
+                        'OPEN_LEDE': TRACK_PAGES['open']['lede'], 'FINE_LEDE': TRACK_PAGES['fine-tuning']['lede']}.items():
+        html = html.replace('{{' + name + '}}', value)
+    return html
+
+
+ROUTES = {'/open': 'open', '/fine-tuning': 'fine-tuning'}
+LOCAL_HOSTS = ('127.0.0.1', 'localhost', '::1')
+ALIASES = {'/fine-tune': '/fine-tuning', '/finetuning': '/fine-tuning', '/open-track': '/open'}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -871,13 +1405,46 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({'error': 'not found'}, 404)
         self._bytes(path.read_bytes(), STATIC_TYPES.get(path.suffix, 'application/octet-stream'))
 
+    def _refuse(self):
+        """Answer only this computer's own page. The server listens on localhost, but a web page the operator has
+        open could still send it requests (or reach it through DNS rebinding) and move the rover or open rides.
+        Returns True when the request was refused."""
+        host = urlsplit('//' + (self.headers.get('Host') or '')).hostname
+        if host not in LOCAL_HOSTS:
+            self._json({'error': 'This page only answers on 127.0.0.1 or localhost'}, 403)
+            return True
+        if self.command != 'POST':
+            return False
+        origin = self.headers.get('Origin')
+        if origin is not None:
+            parts = urlsplit(origin)
+            if (parts.scheme != 'http' or parts.hostname not in LOCAL_HOSTS
+                    or parts.port != self.server.server_address[1]):
+                self._json({'error': 'Requests must come from this operator page'}, 403)
+                return True
+        if (self.headers.get('Content-Type') or '').split(';')[0].strip().lower() != 'application/json':
+            self._json({'error': 'Send JSON (Content-Type: application/json)'}, 415)
+            return True
+        return False
+
     def do_GET(self):
+        if self._refuse():
+            return
         parts = urlsplit(self.path)
-        if parts.path == '/':
-            self._bytes(PAGE.encode(), 'text/html; charset=utf-8')
+        path = parts.path.rstrip('/') or '/'
+        if path == '/':
+            self._bytes(render_landing().encode(), 'text/html; charset=utf-8')
+        elif path in ROUTES:
+            self._bytes(render_page(ROUTES[path]).encode(), 'text/html; charset=utf-8')
+        elif path in ALIASES:
+            self.send_response(302)
+            self.send_header('Location', ALIASES[path])
+            self.send_header('Content-Length', '0')
+            self.end_headers()
         elif parts.path.startswith('/static/'):
             self._static(parts.path[len('/static/'):])
         elif parts.path == '/api/state':
+            self.operator.seen()
             self._json(self.operator.state())
         elif parts.path == '/api/missions':
             bot = parse_qs(parts.query).get('bot', [''])[0].strip()
@@ -889,6 +1456,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'missions': [], 'error': f'{type(exc).__name__}: {exc}'[:300]})
         elif parts.path == '/api/diagnostics':
             self._json(self.operator.diagnostics_dump())
+        elif parts.path == '/harness/picture.jpg':
+            picture = self.operator.harness_picture()
+            if picture is None:
+                return self._json({'error': 'no picture'}, 404)
+            self._bytes(picture, 'image/jpeg')
         elif parts.path == '/frame.jpg':
             frame = self.operator.frame_jpeg()
             if frame is None:
@@ -898,6 +1470,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'error': 'not found'}, 404)
 
     def do_POST(self):
+        if self._refuse():
+            return
         length = int(self.headers.get('Content-Length') or 0)
         try:
             payload = json.loads(self.rfile.read(length) or b'{}')
@@ -907,8 +1481,18 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/api/start':
                 self.operator.start(bot=str(payload.get('bot', '')), mission=str(payload.get('mission', '')),
                                     checkpoint=str(payload.get('checkpoint', '')), track=str(payload.get('track', '')),
-                                    execute=bool(payload.get('execute', True)))
+                                    execute=bool(payload.get('execute', True)),
+                                    instruction=str(payload.get('instruction', '')), scene=str(payload.get('scene', '')))
                 self._json({'ok': True})
+            elif self.path == '/api/harness/start':
+                self._json({'ok': True, 'run': self.operator.start_harness(str(payload.get('model', '')),
+                                                                         str(payload.get('instruction', '')))})
+            elif self.path == '/api/harness/stop':
+                self._json({'ok': self.operator.stop_harness('Stopped by the operator')})
+            elif self.path == '/api/endpoints':
+                policy = payload.get('policy')
+                self._json(self.operator.set_endpoints(str(payload.get('router', '')),
+                                                       None if policy is None else str(policy)))
             elif self.path == '/api/answer':
                 self._json({'ok': self.operator.answer(payload.get('value', ''))})
             elif self.path == '/api/connect':
@@ -939,8 +1523,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'ok': False, 'error': f'{type(exc).__name__}: {exc}'[:300]}, 409)
 
 
-def serve(config, *, host='127.0.0.1', port=8770):
+def serve(config, *, host='127.0.0.1', port=8770, verify_keys=False):
     operator = Operator(config)
+    operator.verify_keys = verify_keys
     handler = type('OperatorHandler', (Handler,), {'operator': operator})
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
@@ -952,13 +1537,23 @@ def main():
     parser.add_argument('config', nargs='?', default='configs/robot.yaml')
     parser.add_argument('--port', type=int, default=8770)
     parser.add_argument('--no-browser', action='store_true')
+    parser.add_argument('--env-file', default='.env',
+                        help='KEY=VALUE file loaded before the config (default ./.env): OPENAI_API_KEY, ANTHROPIC_API_KEY, '
+                             'FRODOBOTS_SDK_TOKEN, COLOSSEUM_CLIENT_TOKEN; robot.yaml names them with env:')
+    parser.add_argument('--track', choices=sorted(TRACK_PAGES), help='open this track\'s page instead of the landing page')
     args = parser.parse_args()
+    loaded = load_env_file(args.env_file)
+    if loaded:
+        print(f'Loaded from {args.env_file}: {", ".join(sorted(loaded))}', flush=True)
     config = RobotClientConfig.from_yaml(args.config)
+    if not client_token_set(config.token) and os.environ.get('COLOSSEUM_CLIENT_TOKEN'):
+        config = replace(config, token=os.environ['COLOSSEUM_CLIENT_TOKEN'].strip())
     if config.robot_type != ROVER_TYPE:
         print(f'Note: {config.robot_type} prompts are shown on the page too, but the live view is for the Earth Rover.', flush=True)
-    server, _ = serve(config, port=args.port)
-    url = f'http://127.0.0.1:{server.server_address[1]}/'
-    print(f'Operator page: {url}  (Ctrl-C to quit)', flush=True)
+    server, _ = serve(config, port=args.port, verify_keys=True)  # the real page checks each model's key and ID
+    base = f'http://127.0.0.1:{server.server_address[1]}'
+    url = base + ('/' + args.track if args.track else '/')
+    print(f'Operator pages: {base}/open (Open track) · {base}/fine-tuning (Fine-tune track)  (Ctrl-C to quit)', flush=True)
     if not args.no_browser:
         webbrowser.open(url)
     try:

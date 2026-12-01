@@ -3,7 +3,14 @@
 // drive controls (d-pad / WASD streamed at 10 Hz while held, exactly one zero on release).
 (function () {
   const $ = id => document.getElementById(id);
+  // Each track has its own page (/open, /fine-tuning); the page's track is fixed by the server in <body data-track>.
+  const PAGE_TRACK = document.body.dataset.track || '';
+  const TRACK_NAMES = { open: 'Open track', 'fine-tuning': 'Fine-tune track' };
+  const escHtml = text => String(text == null ? '' : text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const botSlug = text => String(text || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  const sameTrack = track => !PAGE_TRACK || !track || String(track).replace('_', '-') === PAGE_TRACK;
   let missions = [], lastPrompt = 0, state = {};
+  const aiDriving = s => !!(s && s.harness && s.harness.active);  // an AI drive holds the rover (its ride and the model)
   async function api(path, body) {
     const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
     return r.json();
@@ -179,7 +186,7 @@
     feedback('Stopping…', false, true);
     const data = await api('/api/halt', {});
     if (data.error) feedback(data.error, true);
-    else if (data.aborting) feedback('Aborting the trial; its adapter stops the rover.');
+    else if (data.aborting) feedback(data.ai ? 'Stopping the AI drive; it stops the rover and ends the ride.' : 'Aborting the trial; its adapter stops the rover.');
     else feedback(data.ok ? 'Stop confirmed by the rover.' : 'Stop NOT confirmed: check the rover.', !data.ok, !data.ok);
   }
   pads.forEach(pad => {
@@ -212,11 +219,41 @@
   const RoverVideo = (function () {
     const FRONT_UID = 1000, REAR_UID = 1001;
     let client = null, current = null, switching = false, audioTrack = null, audioPlaying = false, snapshotTimer = null;
-    let connState = '', lastError = '';
+    let connState = '', lastError = '', lastReason = '';
+    // Agora drops this viewer when another page joins with the same spectator identity (UID_BANNED: this page open in
+    // two tabs). Then the page holds off until it is looked at again; other drops rejoin by themselves, a few times.
+    let hold = false, retries = 0, retryTimer = null;
+    const MAX_RETRIES = 5;
     const subscribed = {};  // 'uid:mediaType' of the tracks this page plays, for the diagnostics card
     const audioTracks = {};
     function status(text, isError) { $('videoState').textContent = text; $('videoState').className = isError ? 'err' : 'muted'; if (isError) lastError = text; }
-    function placeholder(text) { $('front-placeholder').hidden = !text; $('front-placeholder').textContent = text || ''; }
+    function placeholder(text, action) {
+      $('front-placeholder').hidden = !text; $('front-placeholder').textContent = text || '';
+      $('front-placeholder').classList.toggle('action', !!action);
+    }
+    function offerRetry(on) { $('videoRetry').hidden = !on; }
+    function rejoin() {  // the next poll joins again with the current credentials
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+      hold = false; current = null; offerRetry(false);
+      placeholder('Reconnecting the video…');
+    }
+    function lost(reason) {
+      if (reason === 'UID_BANNED') {  // the same viewer joined from another tab or window of this page
+        hold = true; offerRetry(true);
+        status('video open in another tab', true);
+        placeholder('This rover video is open in another tab or window of this page. Click here, or press Reconnect video, to watch it here.', true);
+        return;
+      }
+      if (retries >= MAX_RETRIES) {
+        hold = true; offerRetry(true);
+        status(`video lost (${reason || 'unknown'})`, true);
+        placeholder('The video connection keeps dropping. Click here, or press Reconnect video, to try again.', true);
+        return;
+      }
+      retries += 1; hold = true;
+      status(`video dropped (${reason || 'unknown'}); reconnecting…`, true);
+      retryTimer = setTimeout(rejoin, 1000 * Math.min(2 ** retries, 10));
+    }
     function selectAudio() {  // prefer the front publisher; never play until the operator unmutes
       const next = audioTracks[FRONT_UID] || audioTracks[REAR_UID] || null;
       if (next !== audioTrack) {
@@ -241,7 +278,13 @@
     function join(video) {
       current = video;
       const me = client = AgoraRTC.createClient({ mode: 'rtc', codec: 'vp8' });
-      me.on('connection-state-change', s => { if (me === client) { connState = s; status(s === 'CONNECTED' ? 'live' : s.toLowerCase()); } });
+      me.on('connection-state-change', (s, previous, reason) => {
+        if (me !== client) return;
+        connState = s; lastReason = reason || '';
+        if (s === 'CONNECTED') { retries = 0; offerRetry(false); status('live'); return; }
+        if (s === 'DISCONNECTED' && reason && reason !== 'LEAVE') { lost(reason); return; }
+        status(s.toLowerCase());
+      });
       me.on('user-published', (user, mediaType) => {
         const uid = parseInt(user.uid, 10);
         if (uid !== FRONT_UID && uid !== REAR_UID) return;  // not other spectators nor the link's headless page
@@ -264,7 +307,7 @@
       });
       placeholder('Joining the rover channel…');
       me.join(video.appid, video.channel, video.rtcToken, parseInt(video.uid, 10) || null)
-        .catch(err => { status('join failed: ' + (err.message || err), true); placeholder('Video connection failed; reload the page.'); });
+        .catch(err => { if (me === client) lost('join failed: ' + (err.code || err.message || err)); });
     }
     function snapshots(on) {  // a link without a spectator identity (the simulator): the operator process's frames
       $('cam').hidden = !on; $('front-player').hidden = on;
@@ -281,10 +324,17 @@
         return;
       }
       snapshots(false);
-      if (switching || (client && current && ['channel', 'uid', 'rtcToken'].every(k => current[k] === video[k]))) return;
+      const same = client && current && ['channel', 'uid', 'rtcToken'].every(k => current[k] === video[k]);
+      if (same && hold) return;  // waiting to rejoin, or for the operator after another tab took the video
+      if (hold && !same && current) { hold = false; retries = 0; }  // new credentials (a ride, a reconnect): join them
+      if (switching || hold || same) return;
       switching = true;
       leave().then(() => join(video)).finally(() => { switching = false; });
     }
+    $('videoRetry').onclick = () => { retries = 0; rejoin(); };
+    $('front-placeholder').addEventListener('click', () => { if ($('front-placeholder').classList.contains('action')) { retries = 0; rejoin(); } });
+    // The tab the operator is looking at takes the video back from another tab of this page.
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && hold && lastReason === 'UID_BANNED') { retries = 0; rejoin(); } });
     $('audio').onclick = () => {
       if (!audioTrack) return;
       if (audioPlaying) audioTrack.stop(); else audioTrack.play();
@@ -292,7 +342,7 @@
       $('audio').textContent = audioPlaying ? 'Mute audio' : 'Unmute audio';
     };
     if (typeof AgoraRTC !== 'undefined' && AgoraRTC.setLogLevel) AgoraRTC.setLogLevel(2);
-    function state() { return { state: connState, channel: current ? current.channel : null, uid: current ? current.uid : null, playing: Object.keys(subscribed), error: lastError }; }
+    function state() { return { state: connState, reason: lastReason, channel: current ? current.channel : null, uid: current ? current.uid : null, playing: Object.keys(subscribed), error: lastError }; }
     return { sync, state };
   })();
 
@@ -304,7 +354,17 @@
     $('mission').innerHTML = '<option value="">— choose —</option>' + missions.map(m => `<option value="${m.slug}">${m.slug} (${m.type}, ${(m.checkpoints || []).length} checkpoints)</option>`).join('');
     $('missionInfo').textContent = data.note || data.error || (missions.length ? `${missions.length} SDK-enabled mission(s).` : 'This bot has no SDK-enabled active missions; create one in the FrodoBots admin.');
     fillCheckpoints();
+    if (PAGE_TRACK === 'open') autoMission();
   };
+  // The Open track page has no mission picker: the ride opens on the rover's first mission with checkpoints, and its
+  // last checkpoint is the GPS destination the models are given (the instruction says what to actually do).
+  function autoMission() {
+    const pick = missions.find(m => (m.checkpoints || []).length) || missions[0];
+    if (!pick) return;
+    if (!$('mission').value) { $('mission').value = pick.slug; fillCheckpoints(); }
+    const cps = selectedCheckpoints(), last = cps.length ? cps[cps.length - 1].sequence : null;
+    $('missionInfo').textContent = `Ride on ${$('mission').value}` + (last != null ? `, destination checkpoint #${last} (picked automatically).` : ' (picked automatically).');
+  }
   function selectedCheckpoints() { const m = missions.find(x => x.slug === $('mission').value); return (m && m.checkpoints) || []; }
   function fillCheckpoints() {
     const cps = selectedCheckpoints();
@@ -314,12 +374,74 @@
   }
   $('mission').onchange = fillCheckpoints;
   $('checkpoint').onchange = () => RoverMap.setCheckpoints(selectedCheckpoints(), $('checkpoint').value);
+  /* ---------- Open track instruction: typed before the session starts ---------- */
+  const keep = { get(key, fallback) { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch (e) { return fallback; } },
+    set(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* private window */ } } };
+  const EXAMPLES = ['Drive to the tree and stop next to it.', 'Turn around and drive to the nearest bench, then stop.',
+    'Follow the path to the next corner without touching the planters or kerbs, and stop.', 'Go around the parked car and stop behind it.'];
+  function renderInstructionSuggestions() {
+    if (!$('instructionSugg')) return;
+    const recent = keep.get('rc-rover-instructions', []).filter(t => !EXAMPLES.includes(t));
+    $('instructionSugg').innerHTML = recent.concat(EXAMPLES).slice(0, 8).map(t => `<button type="button" data-text="${escHtml(t)}">${escHtml(t)}</button>`).join('');
+    $('instructionSugg').querySelectorAll('[data-text]').forEach(b => { b.onclick = () => { if ($('instruction').disabled) return; $('instruction').value = b.dataset.text; $('instruction').dispatchEvent(new Event('input')); $('instruction').focus(); }; });
+  }
+  if ($('instruction')) {
+    renderInstructionSuggestions();
+    $('instruction').addEventListener('keydown', e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) ($('rideStart') || $('start')).onclick(); });
+  }
+  let sceneFor = null;
+  function renderInstruction(s) {
+    if (!$('instruction')) return;
+    if (sceneFor !== s.bot) { sceneFor = s.bot; if (!$('scene').value) $('scene').value = keep.get('rc-rover-scene:' + (s.bot || ''), ''); }
+    $('instruction').disabled = $('scene').disabled = !!s.running;
+  }
+
   $('start').onclick = async () => {
-    const data = await api('/api/start', { bot: $('bot').value.trim(), mission: $('mission').value, checkpoint: $('checkpoint').value, track: $('track').value, execute: $('execute').value === '1' });
-    if (data.error) $('error').textContent = data.error;
+    if (PAGE_TRACK === 'open' && !$('mission').value) {
+      await $('list').onclick();
+      if (!$('mission').value) { $('error').textContent = 'This rover has no SDK-enabled mission to ride on; create one in the FrodoBots admin.'; return; }
+    }
+    const body = { bot: $('bot').value.trim(), mission: $('mission').value, checkpoint: $('checkpoint').value, track: PAGE_TRACK || $('track').value, execute: $('execute').value === '1' };
+    if ($('instruction')) {  // the Open track page: the models get the instruction typed here
+      const text = $('instruction').value.trim(), scene = $('scene').value.trim();
+      if (!text) { $('error').textContent = 'Write the instruction for the models first.'; $('instruction').focus(); return; }
+      keep.set('rc-rover-instructions', [text].concat(keep.get('rc-rover-instructions', []).filter(t => t !== text)).slice(0, 6));
+      keep.set('rc-rover-scene:' + body.bot, scene);
+      Object.assign(body, { instruction: text, scene });
+      renderInstructionSuggestions();
+    }
+    const data = await api('/api/start', body);
+    $('error').textContent = data.error || '';
   };
+
+  /* ---------- Router and model: the URLs the operator pastes ---------- */
+  let endpointsFilled = false;
+  function renderEndpoints(s) {
+    const ep = s.endpoints || {};
+    if (!endpointsFilled && ep.api_url) {  // fill once; afterwards the fields hold what the operator typed
+      $('routerUrl').value = ep.api_url; $('policyUrl').value = ep.policy_server_url || ''; endpointsFilled = true;
+    }
+    const parts = [`Router <b>${escHtml(ep.api_url || '—')}</b> ${s.router_ok ? '<span class="ok">reachable</span>' : '<span class="err">not reachable</span>'}`];
+    parts.push(ep.client_token ? 'client token <span class="ok">set</span>' : 'client token <span class="err">missing</span> (COLOSSEUM_CLIENT_TOKEN in .env or token in robot.yaml)');
+    if (PAGE_TRACK === 'open' || ep.policy_server_url) {
+      parts.push(ep.policy_server_url ? `models on <b>${escHtml(ep.policy_server_url)}</b>` : '<span class="err">no Policy Server: paste its URL</span>');
+      const keys = ep.llm_providers || [];
+      parts.push(keys.length ? `LLM keys offered: <b>${keys.map(escHtml).join(', ')}</b>` : '<span class="err">no LLM keys (OPENAI_API_KEY / ANTHROPIC_API_KEY in .env)</span>');
+    } else parts.push('remote inference');
+    $('endpointInfo').innerHTML = parts.join(' · ');
+    $('applyEndpoints').disabled = !!s.running;
+  }
+  $('applyEndpoints').onclick = async () => {
+    const data = await api('/api/endpoints', { router: $('routerUrl').value, policy: $('policyUrl').value });
+    if (data.error) { $('error').textContent = data.error; return; }
+    $('error').textContent = '';
+    $('routerUrl').value = data.api_url; $('policyUrl').value = data.policy_server_url || '';
+  };
+  ['routerUrl', 'policyUrl'].forEach(id => $(id).addEventListener('keydown', e => { if (e.key === 'Enter') $('applyEndpoints').onclick(); }));
   $('abort').onclick = () => api('/api/abort', {});
-  $('connectBtn').onclick = async () => { const data = await api('/api/connect', { bot: $('bot').value.trim() }); if (data.error) $('error').textContent = data.error; else setTimeout(() => $('list').onclick(), 500); };
+  $('bot').addEventListener('change', () => { $('bot').value = botSlug($('bot').value); });
+  $('bot').addEventListener('keydown', e => { if (e.key === 'Enter' && !$('connectBtn').hidden) $('connectBtn').onclick(); });
+  $('connectBtn').onclick = async () => { $('bot').value = botSlug($('bot').value); const data = await api('/api/connect', { bot: $('bot').value }); if (data.error) $('error').textContent = data.error; else setTimeout(() => $('list').onclick(), 500); };
   $('disconnectBtn').onclick = async () => { clearDriveState(); const data = await api('/api/disconnect', {}); if (data.error) $('error').textContent = data.error; };
   $('stop').onclick = () => api('/api/stop', {});
   $('send').onclick = () => api('/api/answer', { value: $('answer').value }).then(() => { $('answer').value = ''; });
@@ -334,8 +456,9 @@
     (p.options || []).forEach(o => { const b = document.createElement('button'); b.textContent = o.label; b.className = 'primary'; b.onclick = () => api('/api/answer', { value: o.value }); $('choices').appendChild(b); });
     if (!p.options) $('answer').focus();
   }
-  function renderResults(rows) {
-    if (!rows.length) { $('results').textContent = 'No results yet.'; return; }
+  function renderResults(all) {
+    const rows = (all || []).filter(r => sameTrack(r.track));  // each page lists its own track's evaluations
+    if (!rows.length) { $('results').textContent = PAGE_TRACK ? `No ${TRACK_NAMES[PAGE_TRACK]} results yet.` : 'No results yet.'; return; }
     $('results').innerHTML = '<table><tr><th>When</th><th>Evaluation</th><th>Task</th><th>Score</th><th>Status</th></tr>' + rows.map(r => {
       const score = Object.entries(r.outcomes || {}).map(([side, o]) => `${side}: ${o.success ? 'success' : 'no'} (${Math.round((o.partial_success || 0) * 4)}/4)`).join('<br>');
       const status = r.submitted ? '<span class="ok">submitted</span>' + (r.uploaded.length ? ', dataset uploaded' : ', upload pending') : '<span class="muted">in progress</span>';
@@ -354,10 +477,10 @@
     $('mapInfo').innerHTML = parts.join(' · ');
   }
   function renderDrive(s) {
-    pads.forEach(pad => { pad.disabled = !s.manual; });
+    pads.forEach(pad => { pad.disabled = !s.manual || aiDriving(s); });
     $('halt').disabled = !(s.manual || s.trial);
-    $('lamp').disabled = !s.manual;
-    if (!s.manual) clearDriveState();
+    $('lamp').disabled = !s.manual || aiDriving(s);
+    if (!s.manual || aiDriving(s)) clearDriveState();
     if (lamp !== s.lamp) { lamp = s.lamp; renderLamp(); }
     if (s.drive_error) feedback(s.drive_error, true, true);
     else if (!$('driveStatus').textContent || $('driveStatus').dataset.auto) {
@@ -489,8 +612,8 @@
         case 'instruction': {
           const scene = store.get('rc-rover-scene:' + (s.bot || ''), '');
           const d = destination(c);
-          return `<div class="lead">Write what the rover should do. Both models get the same instruction and start from the same place; the Router picks which runs first.</div>
-            <label>Instruction<textarea id="abInstruction" placeholder="Drive to checkpoint 2 and stop there."></textarea></label>
+          return `<div class="lead">Write what the rover should do, in English, such as “Drive to the tree and stop next to it”. Both models get the same instruction and start from the same place; the Router picks which runs first.</div>
+            <label>Instruction<textarea id="abInstruction" placeholder="Drive to the tree on the left and stop next to it."></textarea></label>
             <div class="sugg">${suggestions().map(t => `<button type="button" data-text="${esc(t)}">${esc(t)}</button>`).join('')}</div>
             <label>Scene<input id="abScene" value="${esc(scene)}" placeholder="Wuhan plaza, paved, pedestrians and scooters, hedge planters with kerbs"></label>
             <div class="muted">Destination: ${d ? esc(d.label) : 'the checkpoint chosen below'}${d && fix(s) ? ` · ${Math.round(distanceM(fix(s)[0], fix(s)[1], d.lat, d.lng))} m from the rover` : ''}.</div>
@@ -634,29 +757,170 @@
     return { render, handles };
   })();
 
+  /* ---------- Open page: 1 instruction · 2 model · 3 rover · 4 Start (start_ride, the model drives, end_ride) ---------- */
+  const AiDrivers = (function () {
+    if (!$('models')) return { render() {} };
+    const STATUS = { starting: 'Starting', looking: 'Getting a picture', thinking: 'Thinking', driving: 'Driving', settling: 'Stopped', waiting: 'Still', ended: 'Ended' };
+    const OUTCOME = { done: ['Done', 'good'], give_up: ['Gave up', 'badc'], stopped: ['Stopped', ''], limit: ['Limit reached', 'badc'], error: ['Error', 'badc'] };
+    const RIDE = { starting: 'Opening the ride', driving: 'Riding', ending: 'Ending the ride', reconnecting: 'Ride ended', ended: 'Ride ended', error: 'Failed' };
+    const TAGS = { reject: 'Rejected', info: 'Info', error: 'Error', end: 'End' };
+    const PROVIDER_NAMES = { anthropic: 'Anthropic', openai: 'OpenAI', google: 'Google' };  // others show their provider key
+    const STEPS = ['step1', 'step2', 'step3', 'step4'];
+    let built = '', pictureSeq = 0, logKey = '', notice = '', selected = keep.get('rc-rover-model', '');
+    function build(drivers) {
+      const key = JSON.stringify(drivers.map(d => [d.id, d.label, d.model, d.provider, d.env_key]));
+      if (key === built) return;
+      built = key;
+      if (!drivers.some(d => d.id === selected)) selected = ((drivers.find(d => d.key_set) || drivers[0]) || {}).id || '';
+      $('models').innerHTML = drivers.map(d => `<button type="button" class="model-opt" role="radio" data-model="${escHtml(d.id)}">
+        <b>${escHtml(d.label)}</b><small>${escHtml(PROVIDER_NAMES[d.provider] || d.provider)} · <span class="kbd">${escHtml(d.model)}</span></small>
+        <small class="keyline" data-key="${escHtml(d.id)}"></small></button>`).join('');
+      $('models').querySelectorAll('[data-model]').forEach(b => {
+        b.onclick = () => { if (aiDriving(state)) return; selected = b.dataset.model; keep.set('rc-rover-model', selected); notice = ''; render(state); };
+      });
+    }
+    function keyState(d) {  // ok | bad | checking | missing
+      if (!d || !d.key_set) return 'missing';
+      return !d.check ? 'checking' : d.check.ok ? 'ok' : 'bad';
+    }
+    function keyLine(d) {
+      const k = keyState(d);
+      if (k === 'missing') return [`${d.env_key} is empty in the client .env`, 'err'];
+      if (k === 'bad') return [d.check.error, 'err'];
+      if (k === 'checking') return [`${d.env_key} set · checking…`, ''];
+      return [`${d.env_key} works · model found`, 'ok'];
+    }
+    function chosen(s) { return (((s.harness || {}).drivers) || []).find(d => d.id === selected); }
+    $('rideStart').onclick = async () => {
+      const s = state, d = chosen(s), text = $('instruction').value.trim();
+      const why = !text ? ['Write the instruction first (step 1).', $('instruction')] : !d ? ['Pick a model (step 2).']
+        : !d.key_set ? [`${d.env_key} is empty in the client .env (step 2).`] : keyState(d) === 'bad' ? [`${d.label}: ${d.check.error}`]
+        : !s.manual ? ['Connect the rover first (step 3).', $('bot')] : null;
+      if (why) { notice = why[0]; render(s); if (why[1]) why[1].focus(); return; }
+      keep.set('rc-rover-instructions', [text].concat(keep.get('rc-rover-instructions', []).filter(t => t !== text)).slice(0, 6));
+      renderInstructionSuggestions();
+      notice = '';
+      $('rideStart').disabled = true;
+      const data = await api('/api/harness/start', { model: d.id, instruction: text });
+      if (data.error) { notice = data.error; render(state); }
+    };
+    $('rideStop').onclick = $('aiStop').onclick = () => api('/api/harness/stop', {});
+    $('instruction').addEventListener('input', () => { notice = ''; render(state); });
+    const num = (v, digits) => (v >= 0 ? '+' : '') + Number(v).toFixed(digits);
+    function args(e) {
+      const a = e.arguments || {};
+      if (e.tool === 'drive') return `forward ${num(a.forward, 2)} · turn ${num(a.turn, 2)} · ${Number(a.seconds).toFixed(1)} s`;
+      if (e.tool === 'look') return `${a.camera} camera${a.wait_seconds ? ` · wait ${a.wait_seconds} s` : ''}`;
+      return '';
+    }
+    function renderLog(log) {
+      const key = log.length + ':' + (log.length ? log[log.length - 1].t + log[log.length - 1].kind : '');
+      if (key === logKey) return;
+      logKey = key;
+      $('aiLog').innerHTML = log.slice().reverse().map(e => {
+        const tag = e.kind === 'decision' ? e.tool.replace('_', ' ') : (TAGS[e.kind] || e.kind);
+        const meta = [`step ${e.step}`, `${e.t} s`].concat(e.latency_s != null ? [`answered in ${e.latency_s} s`] : [])
+          .concat(e.served_by ? [`served by ${escHtml(e.served_by)}`] : []).join(' · ');
+        const line = e.kind === 'decision' ? args(e) : '';
+        return `<li class="${escHtml(e.kind)}"><div><div class="tag">${escHtml(tag)}</div><div class="meta">${meta}</div></div>` +
+          `<div>${line ? `<div class="args">${escHtml(line)}</div>` : ''}<div>${escHtml(e.text)}</div></div></li>`;
+      }).join('');
+    }
+    function rideLine(ride, run) {
+      const where = (ride.ride_id ? ` <b>${escHtml(ride.ride_id)}</b>` : '') + (ride.mission ? ` on <b>${escHtml(ride.mission)}</b>` : '');
+      if (ride.phase === 'starting') return `${escHtml(ride.detail || 'Opening the ride')}…`;
+      if (ride.phase === 'driving') return `Ride${where} · <b>${escHtml(ride.label)}</b> is driving${run ? ` · step ${run.step}/${run.max_steps}` : ''}. Stop (or Space) stops the rover and ends the ride.`;
+      if (ride.phase === 'ending') return `The model stopped. Stopping the rover and ending the ride${where} (end_ride)…`;
+      if (ride.phase === 'reconnecting') return `Ride${where} <b>ended</b> on FrodoBots, recording off. Reconnecting the camera preview…`;
+      if (ride.phase === 'error') return `<span class="err">Failed: ${escHtml(ride.error)}</span>`;
+      const [word] = run ? (OUTCOME[run.outcome] || ['Ended']) : ['Ended'];
+      return `Ride${where} ended · <b>${escHtml(word)}</b>${ride.detail ? ': ' + escHtml(ride.detail) : ''}`;
+    }
+    function render(s) {
+      if (!s || !s.harness) return;
+      const h = s.harness, run = h.run, ride = h.ride, drivers = h.drivers || [], active = !!h.active;
+      build(drivers);
+      const d = chosen(s);
+      $('models').querySelectorAll('[data-model]').forEach(b => {
+        const on = b.dataset.model === selected;
+        b.classList.toggle('sel', on); b.setAttribute('aria-checked', String(on)); b.disabled = active && !on;
+        const line = b.querySelector('.keyline'), [text, tone] = keyLine(drivers.find(x => x.id === b.dataset.model) || {});
+        if (line.textContent !== text) line.textContent = text;
+        line.className = 'keyline' + (tone ? ' ' + tone : '');
+      });
+      const live = s.link_phase === 'connected' && s.link_live;
+      const done = [!!$('instruction').value.trim(), !!d && ['ok', 'checking'].includes(keyState(d)), !!(live && s.manual), active];
+      const current = active ? 3 : Math.max(0, done.indexOf(false));
+      STEPS.forEach((id, i) => {
+        $(id).classList.toggle('done', i < 3 && done[i]);
+        $(id).classList.toggle('current', i === current);
+        $(id).querySelector('.tick').textContent = i < 3 && done[i] ? '✓ done' : '';
+      });
+      $('instruction').disabled = active || !!s.running;
+      const closing = !!ride && ['ending', 'reconnecting'].includes(ride.phase);  // the rover is already stopped
+      $('rideStart').hidden = active; $('rideStop').hidden = !active || closing;
+      $('rideStart').disabled = !done.slice(0, 3).every(Boolean) || !!s.running;
+      $('rideStart').textContent = d ? `Start with ${d.label}` : 'Start';
+      $('rideStatus').innerHTML = notice ? `<span class="err">${escHtml(notice)}</span>`
+        : ride && (active || ride.phase === 'error' || ride.phase === 'ended') ? rideLine(ride, run)
+        : 'Start opens a ride on the FrodoBots API (start_ride, recording on) and hands the rover to the model. The ride ends (end_ride, recording off) when the model calls done or give up, at a limit, or on Stop.';
+      $('aiCard').hidden = !ride;
+      if (!ride) return;
+      $('aiRide').innerHTML = [ride.ride_id ? `Ride ${escHtml(ride.ride_id)}` : '', ride.mission ? `mission ${escHtml(ride.mission)}` : (ride.ride_id ? 'prompt ride' : ''),
+        ride.run_id ? `run <span class="kbd">${escHtml(ride.run_id)}</span>` : ''].filter(Boolean).join(' · ');
+      $('aiLabel').textContent = `${ride.label} · ${(drivers.find(x => x.id === ride.model) || {}).model || ride.model}`;
+      const [word, tone] = !run ? [RIDE[ride.phase] || ride.phase, ride.phase === 'error' ? 'badc' : 'live']
+        : run.running ? [STATUS[run.status] || run.status, 'live'] : (OUTCOME[run.outcome] || ['Ended', '']);
+      $('aiState').textContent = word;
+      $('aiState').className = 'chip' + (tone ? ' ' + tone : '');
+      $('aiDetail').textContent = !run ? (ride.error || ride.detail || '') : run.running ? run.detail : run.note;
+      const usage = (run && run.usage) || {};
+      $('aiFigures').innerHTML = run ? [[`${run.step}/${run.max_steps}`, 'steps'], [`${Math.round(run.elapsed_s)} s`, 'elapsed'],
+        [`${(usage.input_tokens || 0).toLocaleString()} / ${(usage.output_tokens || 0).toLocaleString()}`, 'tokens in / out']]
+        .map(([v, k]) => `<div><b>${escHtml(v)}</b><small>${k}</small></div>`).join('') : '';
+      $('aiInstruction').textContent = `Instruction: ${ride.instruction || ''}`;
+      $('aiStop').hidden = !active || closing;
+      if (run && run.picture_seq && run.picture_seq !== pictureSeq) { pictureSeq = run.picture_seq; $('aiPicture').src = '/harness/picture.jpg?seq=' + pictureSeq; }
+      $('aiPicture').hidden = !run || !run.picture_seq;
+      renderLog(run ? run.log || [] : []);
+    }
+    return { render };
+  })();
+
   async function poll() {
     try {
       const s = await api('/api/state');
       state = s;
       $('phase').textContent = `${s.robot_type} · ${s.phase}` + (s.mission ? ` · mission ${s.mission}` : '');
       if (!$('bot').value && s.bot) $('bot').value = s.bot;
-      if (s.track && !$('track').dataset.set) { $('track').value = s.session_track || s.track; $('track').dataset.set = '1'; }
-      $('start').disabled = s.running; $('abort').disabled = !s.running; $('stop').disabled = !s.running;
+      if (PAGE_TRACK) $('track').value = PAGE_TRACK;
+      else if (s.track && !$('track').dataset.set) { $('track').value = s.session_track || s.track; $('track').dataset.set = '1'; }
+      // One operator process drives one rover: a session started on the other track's page is shown here, not run twice.
+      const elsewhere = s.running && PAGE_TRACK && s.session_track && s.session_track !== PAGE_TRACK;
+      $('trackNotice').hidden = !elsewhere;
+      if (elsewhere) $('trackNotice').innerHTML = `A ${escHtml(TRACK_NAMES[s.session_track] || s.session_track)} session is running on this rover. <a href="/${escHtml(s.session_track)}">Go to its page</a> to follow or stop it.`;
+      $('start').disabled = s.running; $('abort').disabled = !s.running || elsewhere; $('stop').disabled = !s.running;
+      const live = s.link_phase === 'connected' && s.link_live;
+      $('liveTag').classList.toggle('on', !!live);
+      $('liveBot').textContent = s.bot ? `${s.bot} · ${live ? 'live' : s.link_phase === 'connecting' ? 'connecting' : 'not connected'}` : 'No rover';
+      renderEndpoints(s);
+      renderInstruction(s);
       const linked = s.link_phase === 'connected' || s.link_phase === 'connecting';
-      $('connectBtn').hidden = linked; $('disconnectBtn').hidden = !linked; $('disconnectBtn').disabled = s.running || s.link_phase === 'connecting';
+      $('connectBtn').hidden = linked; $('disconnectBtn').hidden = !linked; $('disconnectBtn').disabled = s.running || aiDriving(s) || s.link_phase === 'connecting';
       $('bot').disabled = linked;
       $('status').innerHTML = `Router ${s.router_ok ? '<span class="ok">reachable</span>' : '<span class="err">not reachable at ' + s.api_url + ' (start it: start-router.sh)</span>'} · Rover ${
         s.link_phase === 'connected' ? (s.link_live ? '<span class="ok">connected' + (s.mission ? ' · riding ' + s.mission : ' (preview, no ride)') + '</span>' : '<span class="muted">connected · no stream yet (switching channel; if this stays, Disconnect then Connect)</span>') :
         s.link_phase === 'connecting' ? '<span class="muted">connecting…</span>' :
         s.link_phase === 'error' ? '<span class="err">' + (s.link_error || 'connection failed') + '</span>' : '<span class="muted">not connected</span>'}`;
-      renderPrompt(s.pending);
-      OpenTrack.render(s);
+      if (elsewhere) { renderPrompt(null); $('abCard').hidden = true; }  // its questions are answered on its own page
+      else { renderPrompt(s.pending); OpenTrack.render(s); }
       $('log').textContent = s.log.join('\n'); $('log').scrollTop = $('log').scrollHeight;
       $('error').textContent = s.error || '';
       RoverVideo.sync(s.connected ? s.video : null, s.connected);
       $('telemetry').innerHTML = s.telemetry ? Object.entries(s.telemetry).map(([k, v]) => `<span class="chip">${k} ${v}</span>`).join(' ') : (s.link_phase === 'connecting' || s.running ? 'Connecting to the rover…' : 'Not connected. Enter the bot slug and press Connect.');
       renderMap(s.telemetry, s.goal);
       renderDrive(s);
+      AiDrivers.render(s);
       renderDiagnostics(s);
       renderResults(s.results);
       $('admin').href = s.api_url + '/admin/overview'; $('review').href = s.api_url + '/api/eval/review/fine-tuning';

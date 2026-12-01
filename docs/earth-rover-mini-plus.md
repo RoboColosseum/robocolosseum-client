@@ -73,11 +73,18 @@ first thing to run on a new rover or operator machine.
 
 ## Operator page
 
-`colosseum-rover-ui configs/robot.yaml` opens http://127.0.0.1:8770 and works
-like the SDK dashboard: enter the bot and press **Connect** (a token-only
-session: live front camera and telemetry, no ride yet), pick one of its
-missions and the destination checkpoint, choose the track and whether the
-rover may move, and **Start session**. A trial switches that same connection
+`colosseum-rover-ui configs/robot.yaml` opens http://127.0.0.1:8770, a landing
+page with one operator page per track: **`/open`** (Open track A/B comparisons,
+see [earth-rover-open-track.md](earth-rover-open-track.md)) and
+**`/fine-tuning`** (one policy per trial on a mission's fixed task). It first
+loads the Client's `.env` (`--env-file`, default `./.env`: `OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY`, `FRODOBOTS_SDK_TOKEN`, optional `COLOSSEUM_CLIENT_TOKEN`),
+so `robot.yaml` only names them with `env:`. Each page takes the Router and
+Policy Server URLs pasted by the operator (**Router and model**, **Apply**).
+Then it works like the SDK dashboard: enter the bot and press **Connect** (a
+token-only session: live front camera and telemetry, no ride yet), pick one of
+its missions and the destination checkpoint, choose whether the rover may
+move, and start the session. A trial switches that same connection
 to a ride on the mission and returns to the preview when it ends. The page
 runs exactly the terminal flow, so every question (start trial, score 0–4,
 preference) appears as a form; it also shows whether the Router is reachable,
