@@ -130,6 +130,19 @@ class SimulatedRoverLink:
         with self._lock:
             return dict(self.state), self._stamp()
 
+    def latest_report(self):
+        """A report shaped like the rover's own (the SDK's /data fields), from the simulated state."""
+        if not self.telemetry_enabled or not self.started:
+            return None
+        with self._lock:
+            state, now = dict(self.state), time.time()
+            report = {'latitude': state['latitude'], 'longitude': state['longitude'], 'orientation': state['heading_deg'],
+                      'speed': state['speed'], 'battery': state['battery'], 'gps_signal': 30.0, 'signal_level': 5,
+                      'vibration': 0.0, 'lamp': self.lamp, 'timestamp': now,
+                      'accels': [[0.0, 0.0, 1.0, now]], 'gyros': [[0.0, 0.0, 0.0, now]], 'mags': [[30.0, 0.0, -20.0, now]],
+                      'rpms': [[state[f'rpm_{i}'] for i in range(1, 5)] + [now]]}
+        return report, self._stamp()
+
     def send(self, linear, angular):
         with self._lock:
             self.sent.append((float(linear), float(angular), threading.get_ident(), time.monotonic()))

@@ -35,8 +35,8 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import httpx
 
-from . import evaluation, individual_drives
-from .drive_recorder import DriveRecorder, available as recorder_available
+from . import evaluation, rover_ab, rover_dataset
+from .run_recorder import RunRecorder, available as recorder_available
 from .navigation import FRONT_CAMERA, REAR_CAMERA, ROVER_TYPE
 from .rover_harness import MODELS, HarnessRun, find, make_harness
 from .rover_harness.base import MAX_RUN_S, MAX_STAGES, MAX_STEPS, instruction_list
@@ -276,10 +276,12 @@ class OperatorRover:
         operator = self.operator
         operator._manual(operator._manual_link()).set(forward, turn)
         operator.last_drive = (float(forward), float(turn))
+        operator.last_command = (float(forward), float(turn), time.time())  # what a recording's action holds
 
     def halt(self):
         operator = self.operator
         operator.last_drive = (0.0, 0.0)
+        operator.last_command = (0.0, 0.0, time.time())
         manual = operator.manual
         if manual is None or not manual.is_alive():
             manual = operator._manual(operator._manual_link())
@@ -323,12 +325,15 @@ class Operator:
         self.model_checks = {}    # model id -> {'ok', 'error', 'at'}
         self.checker = None
         self.page_seen = time.monotonic()  # the page polls /api/state; a run stops when it goes silent
-        # Each AI drive records the front and rear cameras from the frames the link decodes (no wait for the
-        # FrodoBots recording), then the operator scores it and sends it to the Router as an individual drive.
+        # Each AI drive records both cameras, the rover's reports and the held command at 10 Hz from what the link
+        # already receives (no wait for the FrodoBots recording).
         self.record_drives = bool(config.recording) and recorder_available()
-        self.drive_record = None  # the last AI drive's saved record (Path)
-        self.drive_send = {'state': 'idle', 'detail': '', 'error': '', 'drive_id': ''}
-        self.sender = None
+        self.last_command = None  # (forward, turn, wall time) the AI driver holds
+        # The Open track comparison this page runs: Policy A and Policy B chosen here, driven here, scored here.
+        self.ab = None
+        self.ab_lock = threading.RLock()
+        self.ab_router = None
+        self.ab_uploads = {}
 
     def event(self, text):
         stamp = time.strftime('%H:%M:%S')
@@ -684,7 +689,7 @@ class Operator:
             raise RuntimeError(f'{self.bot} has no SDK-enabled mission to ride on; create one in the FrodoBots admin')
         return missions[0]['slug']
 
-    def start_harness(self, model_id, instructions, max_steps=None, max_minutes=None):
+    def start_harness(self, model_id, instructions, max_steps=None, max_minutes=None, *, side=None, control=None):
         """The Open page's Start: open a ride on the FrodoBots API (start_ride), let the chosen model
         (rover_harness.MODELS) drive it through the instructions in order, and end the ride (end_ride) when the
         model is done with the last one, gives up, a limit is reached, or STOP. Success means every instruction."""
@@ -709,10 +714,7 @@ class Operator:
         self.ride_cancel.clear()
         self.ride_cancel_reason = ''
         self.harness_run = None
-        if self.sender is not None and self.sender.is_alive():
-            raise RuntimeError('The last drive is still being sent to the Router; wait a moment')
-        self.drive_record = None
-        self.drive_send = {'state': 'idle', 'detail': '', 'error': '', 'drive_id': ''}
+        self.last_command = None
         prompt = instructions[0] if len(instructions) == 1 else '\n'.join(
             f'{i}. {text}' for i, text in enumerate(instructions, 1))
         with self.lock:
@@ -721,7 +723,7 @@ class Operator:
                          'error': '', 'started': time.time(), 'max_steps': steps, 'max_minutes': minutes}
         self.event(f'AI drive: {spec.label} — {len(instructions)} instruction(s): "{instructions[0][:80]}"')
         self.ride_thread = threading.Thread(target=self._ride_worker, args=(link, spec, instructions, steps, minutes),
-                                            name='colosseum-ai-ride', daemon=True)
+                                            kwargs={'side': side, 'control': control}, name='colosseum-ai-ride', daemon=True)
         self.ride_thread.start()
         return dict(self.ride)
 
@@ -738,7 +740,8 @@ class Operator:
             raise ValueError(f'Max {name} must be between {low} and {high}')
         return int(number) if name == 'steps' else number
 
-    def _ride_worker(self, link, spec, instructions, max_steps=MAX_STEPS, max_minutes=MAX_RUN_S / 60):
+    def _ride_worker(self, link, spec, instructions, max_steps=MAX_STEPS, max_minutes=MAX_RUN_S / 60, *, side=None,
+                     control=None):
         """start_ride with the RoboColosseum fields (a prompt ride, no mission), the model's run, then end_ride.
 
         A backend that still needs a mission answers "Mission not found": the ride is then opened on a mission,
@@ -762,6 +765,11 @@ class Operator:
             self.model_checks[spec.id] = {'ok': True, 'error': '', 'at': time.monotonic()}
             if self.ride_cancel.is_set():
                 raise RuntimeError(self.ride_cancel_reason or 'Stopped before the ride opened')
+            if control is not None:  # an Open comparison: the Router must start this run before the rover moves
+                self._ride_set('starting', f'Starting Policy {side} on the Router', run_id=run_id)
+                assigned = control.start()
+                if assigned.get('name') != spec.model:
+                    raise RuntimeError(f"The Router assigned {assigned.get('name')!r} to Policy {side}, not {spec.model!r}")
             self._ride_set('starting', 'Opening the ride (start_ride)', run_id=run_id)
             self.release_manual()  # nothing else sends while the link moves to the ride's channel
             mission = None
@@ -809,40 +817,40 @@ class Operator:
             detail = run.note if run is not None and run.outcome else ''
             self._ride_set('error' if error else 'ended', detail, error=error, ended=time.time())
             self._save_drive(spec, run, recording)
+            if side is not None:
+                self._ab_run_ended(side, control, spec, run, recording, error)
 
     def _start_recorder(self, link, run_id):
-        """Record the front and rear cameras from now until the ride ends (None when recording is off)."""
+        """Record both cameras, the rover's reports and the held command at 10 Hz until the ride ends."""
         if not self.record_drives:
             return None
         folder = Path(self.config.evaluation_dir) / 'ai-drives' / run_id
+        report = getattr(link, 'latest_report', None) or (lambda: None)
         try:
-            recorder = DriveRecorder(link.latest_frames, folder, {'front': FRONT_CAMERA, 'rear': REAR_CAMERA}).start()
+            recorder = RunRecorder(link.latest_frames, report, lambda: self.last_command, folder).start()
         except Exception as exc:
-            self.event(f'Camera recording not started: {type(exc).__name__}: {exc}'[:200])
+            self.event(f'Recording not started: {type(exc).__name__}: {exc}'[:200])
             return None
-        self.event('Recording the front and rear cameras')
+        self.event('Recording both cameras and the rover state at 10 Hz')
         return recorder
 
     def _stop_recorder(self, recorder):
         if recorder is None:
-            return {}
+            return None
         try:
-            videos = recorder.stop()
+            recording = recorder.stop()
         except Exception as exc:
-            self.event(f'Camera recording failed: {type(exc).__name__}: {exc}'[:200])
-            return {'videos': {}, 'errors': [str(exc)[:300]]}
-        for name, info in videos.items():
-            self.event(f"Recorded the {name} camera: {info['frames']} frames ({info['unique_frames']} new) "
-                       f"at {info['width']}x{info['height']}")
-        for text in recorder.errors:
+            self.event(f'Recording failed: {type(exc).__name__}: {exc}'[:200])
+            return None
+        valid = sum(1 for row in recording['rows'] if row['cameras'].get('front_image', {}).get('valid'))
+        self.event(f"Recorded {len(recording['rows'])} frames at 10 Hz ({valid} with a live front camera)")
+        for text in recording['errors']:
             self.event(f'Recording: {text}'[:200])
-        return {'videos': videos, 'started_at': recorder.started_at, 'ended_at': recorder.ended_at,
-                'errors': list(recorder.errors)}
+        return recording
 
     def _save_drive(self, spec, run, recording=None):
         """A local record per AI drive, keyed by run_id: the ride, the model, the prompt, every step and the
-        camera recordings. The operator's score and the Router's answer are added to it later."""
-        recording = recording or {}
+        recordings (videos next to it, the 10 Hz rows in rows.json.gz)."""
         with self.lock:
             ride = dict(self.ride)
         record = {'run_id': ride.get('run_id'), 'ride_id': ride.get('ride_id'), 'bot': self.bot, 'label': spec.label,
@@ -855,91 +863,246 @@ class Operator:
             record.update({key: snapshot[key] for key in ('outcome', 'success', 'stages', 'note', 'step', 'max_steps',
                                                           'max_run_s', 'elapsed_s', 'usage')})
             record['log'] = list(run.log)
-        record['videos'] = recording.get('videos', {})
-        record['recording'] = {key: recording.get(key) for key in ('started_at', 'ended_at', 'errors')}
+        if recording:
+            record['videos'] = recording['videos']
+            record['recording'] = {'frames': len(recording['rows']), **{key: recording.get(key) for key in (
+                'started_at', 'ended_at', 'errors')}}
         try:
             folder = Path(self.config.evaluation_dir) / 'ai-drives'
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / f'{record["run_id"]}.json'
             path.write_text(json.dumps(record, indent=2, default=str))
+            if recording:
+                import gzip
+                rows = folder / record['run_id'] / 'rows.json.gz'
+                rows.parent.mkdir(parents=True, exist_ok=True)
+                rows.write_bytes(gzip.compress(json.dumps(recording, default=str).encode()))
             self._ride_set(ride['phase'], ride.get('detail', ''), record=str(path))
         except OSError as exc:
             self.event(f'AI drive record not saved: {type(exc).__name__}: {exc}'[:200])
-            return
-        self.drive_record = path
-        try:
-            individual_drives.payload(record, self.config, {'success': False, 'partial': 0})
-            self.drive_send = {'state': 'unscored', 'detail': '', 'error': '', 'drive_id': ''}
-        except individual_drives.NotSendable as exc:
-            self.drive_send = {'state': 'unsendable', 'detail': str(exc), 'error': '', 'drive_id': ''}
 
-    # --- the operator's score, sent to the Router as an individual drive ------------------------------------
-    def drive_result(self):
-        """The last AI drive as the page's score form needs it."""
-        path = self.drive_record
-        if path is None:
-            return None
-        try:
-            record = individual_drives.load(path)
-        except (OSError, ValueError):
-            return None
-        return {'run_id': record.get('run_id'), 'ride_id': record.get('ride_id'), 'label': record.get('label'),
-                'videos': {name: {k: info.get(k) for k in ('frames', 'unique_frames', 'width', 'height')}
-                           for name, info in individual_drives.videos(record).items()},
-                'score': record.get('operator'), 'send': dict(self.drive_send),
-                'router_ready': bool(self.config.url) and client_token_set(self.config.token)}
+    # --- an Open track comparison chosen and driven by this page -------------------------------------------
+    def router_ready(self):
+        return bool(self.config.url) and client_token_set(self.config.token)
 
-    def score_drive(self, run_id, success, partial, comment=''):
-        """Save the operator's score for the last drive and send it to the Router in the background."""
-        path = self.drive_record
-        if path is None or path.stem != str(run_id):
-            raise ValueError('That drive is no longer the last one on this page')
-        if not isinstance(success, bool):
-            raise ValueError('Say whether the drive succeeded')
-        try:
-            partial = float(partial)
-        except (TypeError, ValueError):
-            partial = math.nan
-        if not math.isfinite(partial) or not 0 <= partial <= 100:
-            raise ValueError('Partial progress must be between 0 and 100')
-        comment = str(comment or '').strip()
-        if len(comment) > 4000:
-            raise ValueError('The comment can have at most 4000 characters')
-        score = {'success': success, 'partial': 100.0 if success else partial, 'comment': comment}
-        return self._send(path, score)
+    def ab_state(self):
+        with self.ab_lock:
+            return json.loads(json.dumps(self.ab)) if self.ab else None
 
-    def resend_drive(self, run_id):
-        path = self.drive_record
-        if path is None or path.stem != str(run_id):
-            raise ValueError('That drive is no longer the last one on this page')
-        return self._send(path, None)
+    def _ab_side(self, side, **changes):
+        with self.ab_lock:
+            if self.ab:
+                self.ab['sides'][side].update(changes)
 
-    def _send(self, path, score):
-        if self.drive_send['state'] in ('sending', 'sent', 'unsendable'):
-            raise RuntimeError({'sending': 'This drive is being sent', 'sent': 'This drive was already sent',
-                                'unsendable': self.drive_send['detail']}[self.drive_send['state']])
-        if not client_token_set(self.config.token) or not self.config.url:
+    def _ab_upload(self, side, step, status):
+        with self.ab_lock:
+            if self.ab:
+                self.ab['sides'][side]['uploads'][step] = status
+
+    def ab_start(self, model_a, model_b, instruction, scene='', max_steps=None, max_minutes=None):
+        """Create the comparison on the Router (the chosen pair, A first) and start Policy A."""
+        with self.ab_lock:
+            if self.ab and self.ab['phase'] not in ('submitted', 'discarded'):
+                raise RuntimeError('A comparison is in progress: submit or discard it first')
+        if not self.router_ready():
             raise RuntimeError('No client token or Router URL: set COLOSSEUM_CLIENT_TOKEN and ROBOCOLOSSEUM_ROUTER_URL')
-        self.drive_send = {'state': 'sending', 'detail': 'Saving the score', 'error': '', 'drive_id': ''}
+        spec_a, spec_b = find(str(model_a), MODELS), find(str(model_b), MODELS)
+        if spec_a.id == spec_b.id:
+            raise ValueError('Choose two different models for Policy A and Policy B')
+        instructions = instruction_list([instruction])
+        if len(instructions) != 1:
+            raise ValueError('Write one instruction')
+        if len(instructions[0]) > MAX_INSTRUCTION_CHARS:
+            raise ValueError(f'The instruction can have at most {MAX_INSTRUCTION_CHARS} characters')
+        for spec in (spec_a, spec_b):
+            if not spec.key_set():
+                raise RuntimeError(f'{spec.env_key} is empty: add it to the client .env and restart the page')
+        steps = self._limit(max_steps, MAX_STEPS, RUN_STEPS, 'steps')
+        minutes = self._limit(max_minutes, MAX_RUN_S / 60, RUN_MINUTES, 'minutes')
+        self._manual_link()  # connected, and nothing else holds the rover
+        if self.harness_running() or self.running():
+            raise RuntimeError('Something is already driving the rover')
+        router = rover_ab.RouterComparison(self.config)
+        available = router.deployments()
+        deployments = {'A': rover_ab.deployment_for(spec_a, available), 'B': rover_ab.deployment_for(spec_b, available)}
+        assignment = router.create(deployments['A'], deployments['B'], instruction=instructions[0],
+                                   scene=str(scene or '').strip()[:4000], bot=self.bot, max_steps=int(minutes * 60 * 10))
+        runs = {run['side']: run['id'] for run in assignment['runs']}
 
-        def progress(text):
-            self.drive_send = {**self.drive_send, 'detail': text}
+        def side(spec, key):
+            return {'model': spec.id, 'label': spec.label, 'model_name': spec.model, 'provider': spec.provider,
+                    'deployment': deployments[key], 'run_id': runs[key], 'phase': 'waiting', 'frodobots_run_id': '',
+                    'ride_id': '', 'outcome': '', 'note': '', 'error': '', 'started': None, 'ended': None,
+                    'uploads': {'videos': '', 'dataset': '', 'source': ''}}
+        with self.ab_lock:
+            self.ab = {'id': assignment['id'], 'phase': 'run_a', 'instruction': instructions[0],
+                       'scene': str(scene or '').strip()[:4000], 'limits': {'steps': steps, 'minutes': minutes},
+                       'error': '', 'submitted': None, 'sides': {'A': side(spec_a, 'A'), 'B': side(spec_b, 'B')}}
+            self.ab_router = router
+        self.event(f"Open comparison {assignment['id']}: A = {spec_a.label}, B = {spec_b.label}")
+        self._ab_launch('A')
+        return self.ab_state()
 
-        def worker():
+    def ab_run_b(self):
+        """After the reset (the rover driven back by hand, no ride open), start Policy B on the same instruction."""
+        with self.ab_lock:
+            if not self.ab or self.ab['phase'] != 'reset':
+                raise RuntimeError('Run Policy A first, then drive the rover back to the start')
+            self.ab['phase'] = 'run_b'
+        self._ab_launch('B')
+        return self.ab_state()
+
+    def _ab_launch(self, side):
+        with self.ab_lock:
+            ab = self.ab
+            spec = find(ab['sides'][side]['model'], MODELS)
+            control = self.ab_router.control(ab['sides'][side]['run_id'])
+            ab['sides'][side].update(phase='starting', error='', started=time.time())
+        try:
+            self.start_harness(spec.id, [ab['instruction']], ab['limits']['steps'], ab['limits']['minutes'],
+                               side=side, control=control)
+        except Exception as exc:
+            self._ab_side(side, phase='waiting', error=f'{type(exc).__name__}: {exc}'[:300])
+            with self.ab_lock:
+                self.ab['phase'] = 'run_a' if side == 'A' else 'reset'
+            raise
+
+    def _ab_run_ended(self, side, control, spec, run, recording, error):
+        """A run's ride ended: close it on the Router, then upload its videos, dataset and FrodoBots ride."""
+        with self.lock:
+            ride = dict(self.ride or {})
+        rode = bool(ride.get('ride_id'))
+        finished = False
+        if control is not None and control.model is not None and rode:
             try:
-                drive = individual_drives.send(path, self.config, score, progress=progress)
-                self.drive_send = {'state': 'sent', 'error': '', 'drive_id': drive['id'],
-                                   'detail': 'Sent to the Router. It adds the ride\'s GPS track and drive commands; '
-                                             'the drive stays unpublished until an admin approves it.'}
-                self.event(f"AI drive {path.stem} sent to the Router as {drive['id']}")
+                control.finish()
+                finished = True
             except Exception as exc:
-                self.drive_send = {'state': 'failed', 'detail': '', 'drive_id': '',
-                                   'error': f'{type(exc).__name__}: {exc}'[:300]}
-                self.event(f'Sending the AI drive failed: {self.drive_send["error"]}')
+                error = error or f'The Router did not close the run: {type(exc).__name__}: {exc}'[:300]
+        elif control is not None:
+            control.close()
+        snapshot = run.snapshot() if run is not None else {}
+        self._ab_side(side, phase='ended' if finished else 'error', outcome=snapshot.get('outcome') or '',
+                      note=(snapshot.get('note') or '')[:500], frodobots_run_id=ride.get('run_id') or '',
+                      ride_id=str(ride.get('ride_id') or ''), ended=time.time(), error='' if finished else error)
+        with self.ab_lock:
+            if not finished:
+                self.ab['phase'] = 'error'
+                self.ab['error'] = f'Policy {side} did not run ({error or "no ride"}). Discard this comparison and start again.'
+                return
+            self.ab['phase'] = 'reset' if side == 'A' else 'compare'
+        self.event(f'Policy {side} ({spec.label}) done' + (': drive the rover back to the start, then start Policy B'
+                                                           if side == 'A' else ': compare both runs'))
+        thread = threading.Thread(target=self._ab_send_run, args=(side, recording, ride), name=f'colosseum-ab-upload-{side}',
+                                  daemon=True)
+        self.ab_uploads[side] = thread
+        thread.start()
 
-        self.sender = threading.Thread(target=worker, name='colosseum-drive-sender', daemon=True)
-        self.sender.start()
-        return dict(self.drive_send)
+    def _ab_send_run(self, side, recording, ride):
+        """The run's videos (needed before the result), its LeRobot dataset and the FrodoBots ride it drove on."""
+        with self.ab_lock:
+            ab = json.loads(json.dumps(self.ab))
+            router = self.ab_router
+        info = ab['sides'][side]
+        step = 'videos'
+        try:
+            if not recording or set(recording['videos']) != set(rover_ab.CAMERAS):
+                raise RuntimeError('This run has no camera recording')
+            self._ab_upload(side, 'videos', 'uploading')
+            router.upload_videos(info['run_id'], {name: Path(path) for name, path in recording['videos'].items()})
+            self._ab_upload(side, 'videos', 'done')
+            step = 'dataset'
+            self._ab_upload(side, 'dataset', 'building')
+            root = rover_dataset.build(recording, Path(recording['videos']['front_image']).parent / 'lerobot',
+                                       task=ab['instruction'], context={
+                'run_id': info['run_id'], 'assignment_id': ab['id'], 'side': side, 'scene': ab['scene'],
+                'model': {'id': info['model'], 'name': info['model_name'], 'provider': info['provider'],
+                          'deployment': info['deployment'], 'harness_revision': rover_ab.HARNESS_REVISION},
+                'frodobots': {'run_id': ride.get('run_id'), 'ride_id': ride.get('ride_id'), 'bot': self.bot},
+                'model_report': {'outcome': info['outcome'], 'note': info['note']}})
+            self._ab_upload(side, 'dataset', 'uploading')
+            router.upload_dataset(info['run_id'], root)
+            self._ab_upload(side, 'dataset', 'done')
+            step = 'source'
+            self._ab_upload(side, 'source', 'sending')
+            router.source(info['run_id'], frodobots_run_id=ride.get('run_id'), ride_id=ride.get('ride_id'), bot=self.bot,
+                          started_at=recording['started_at'], ended_at=recording['ended_at'])
+            self._ab_upload(side, 'source', 'done')
+            self.event(f'Policy {side}: videos, dataset and ride sent to the Router')
+        except Exception as exc:
+            self._ab_upload(side, step, 'error: ' + f'{type(exc).__name__}: {exc}'[:240])
+            self.event(f'Policy {side}: sending the {step} failed: {type(exc).__name__}: {exc}'[:300])
+
+    def ab_retry_uploads(self):
+        with self.ab_lock:
+            ab = self.ab
+            if not ab:
+                raise RuntimeError('No comparison')
+        for side in ('A', 'B'):
+            info = ab['sides'][side]
+            if info['phase'] != 'ended' or all(v == 'done' for v in info['uploads'].values()):
+                continue
+            thread = self.ab_uploads.get(side)
+            if thread is not None and thread.is_alive():
+                continue
+            import gzip
+            rows = Path(self.config.evaluation_dir) / 'ai-drives' / info['frodobots_run_id'] / 'rows.json.gz'
+            recording = json.loads(gzip.decompress(rows.read_bytes()))
+            ride = {'run_id': info['frodobots_run_id'], 'ride_id': info['ride_id']}
+            self.ab_uploads[side] = threading.Thread(target=self._ab_send_run, args=(side, recording, ride), daemon=True)
+            self.ab_uploads[side].start()
+        return self.ab_state()
+
+    def ab_submit(self, scores, preference, comment=''):
+        """Both outcomes and the preference: the Router records the comparison and the leaderboard counts it."""
+        with self.ab_lock:
+            ab = self.ab
+            if not ab or ab['phase'] != 'compare':
+                raise RuntimeError('Both policies must run before comparing')
+        if preference not in ('A', 'B', 'tie'):
+            raise ValueError('Say which run was better: A, B or tie')
+        outcomes = {}
+        for side in ('A', 'B'):
+            score = (scores or {}).get(side) or {}
+            success = score.get('success')
+            if not isinstance(success, bool):
+                raise ValueError(f'Say whether Policy {side} succeeded')
+            try:
+                partial = float(score.get('partial', 100 if success else 0))
+            except (TypeError, ValueError):
+                partial = math.nan
+            if not math.isfinite(partial) or not 0 <= partial <= 100:
+                raise ValueError(f'Policy {side} progress must be between 0 and 100')
+            outcomes[side] = {'success': success, 'partial_success': 1.0 if success else round(partial / 100, 4)}
+            videos = ab['sides'][side]['uploads']['videos']
+            if videos != 'done':
+                raise RuntimeError(f'Policy {side} videos are not on the Router yet ({videos or "waiting"}); '
+                                   'submit when they are')
+        comment = str(comment or '').strip()[:4000]
+        self.ab_router.result(ab['id'], outcomes, preference, comment)
+        with self.ab_lock:
+            self.ab['phase'] = 'submitted'
+            self.ab['submitted'] = {'outcomes': outcomes, 'preference': preference, 'comment': comment, 'at': time.time()}
+        self.event(f"Comparison {ab['id']} submitted: preference {preference}")
+        return self.ab_state()
+
+    def ab_discard(self, reason='Discarded by the operator'):
+        """Drop the comparison (the Router aborts it). Stop a running policy first."""
+        with self.ab_lock:
+            ab = self.ab
+            if not ab or ab['phase'] in ('submitted', 'discarded'):
+                self.ab = None
+                return None
+        if self.harness_running():
+            raise RuntimeError('Stop the running policy first')
+        try:
+            self.ab_router.abort(ab['id'], reason)
+        except Exception as exc:
+            self.event(f'Router abort failed (it expires on its own): {type(exc).__name__}: {exc}'[:200])
+        with self.ab_lock:
+            self.ab = None
+        self.event(f"Comparison {ab['id']} discarded")
+        return None
 
     def stop_harness(self, reason='Stopped by the operator'):
         if not self.harness_running():
@@ -985,7 +1148,6 @@ class Operator:
             ride = dict(self.ride) if self.ride else None
         return {'drivers': [{**spec.info(), 'check': self.model_check(spec)} for spec in MODELS],
                 'active': self.harness_running(), 'ride': ride, 'run': run.snapshot() if run is not None else None,
-                'result': None if self.harness_running() else self.drive_result(),
                 'recording': self.record_drives}
 
     def harness_picture(self):
@@ -1205,7 +1367,8 @@ class Operator:
                 'goal': robot.goal if robot is not None else None,
                 'link_live': link is not None, 'diagnostics': self.diagnostics(), 'events': list(self.events)[-30:],
                 'session_track': self.session_track, 'comparison': self.comparison_state(),
-                'endpoints': self.endpoints(), 'harness': self.harness_state()}
+                'endpoints': self.endpoints(), 'harness': self.harness_state(),
+                'ab': self.ab_state(), 'router_ready': self.router_ready()}
 
     def missions(self, bot):
         bot = bot_slug(bot)
@@ -1378,11 +1541,11 @@ textarea{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radiu
 .driver.on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);background:var(--accent-tint)}
 .driver b{font:700 15px/1.2 var(--mono);text-transform:uppercase;color:var(--ink-hi)}.driver small{color:var(--muted)}
 .aiNow{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:16px;align-items:start}
-.aiScore{margin-top:16px;padding:14px 16px;border:1px solid var(--line);border-radius:8px;display:grid;gap:10px}.aiScore h3{margin:0}
-.scoreRow{display:grid;grid-template-columns:140px minmax(0,1fr);gap:10px;align-items:start}.scoreLabel{font-weight:600;padding-top:6px}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.pair h4,.compare h4{margin:0 0 6px}
+.compare{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.compare .side{border:1px solid var(--line);border-radius:8px;padding:12px;display:grid;gap:8px}
 .pick{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.pick button[aria-checked=true]{background:var(--accent);border-color:var(--accent);color:#fff}
-.pick input{width:84px}.scoreActions{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
-@media(max-width:700px){.scoreRow{grid-template-columns:minmax(0,1fr)}.scoreLabel{padding-top:0}}
+.pick input{width:84px}.prefer{align-items:center}.scoreLabel{font-weight:600}
+@media(max-width:800px){.pair,.compare{grid-template-columns:minmax(0,1fr)}}
 .aiNow figure{margin:0;display:grid;gap:4px}.aiNow figure small{color:var(--muted)}
 .aiNow img{display:block;width:100%;aspect-ratio:16/9;object-fit:contain;background:#1a211d;border-radius:8px}
 .aiFacts{display:grid;gap:10px;align-content:start}.aiHead{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
@@ -1470,23 +1633,35 @@ LANDING = r"""<!doctype html>
 
 # The Open page: four steps (instruction, model, rover, Start) beside the live camera. Start opens a FrodoBots ride
 # and hands it to the chosen model (rover_harness); the Router's A/B evaluation sits folded at the bottom.
-OPEN_SETUP = r"""<section class="card" id="connect"><div class="head"><h2>Run a model on the rover</h2><span class="chip">Local test drive · not an evaluation</span></div>
+OPEN_SETUP = r"""<section class="card" id="connect"><div class="head"><h2>Open track comparison</h2><span class="chip">Policy A vs Policy B · counts on the leaderboard</span></div>
 <ol class="flow">
-<li class="step" id="step1"><div class="step-head"><span class="num">1</span><h3>Write the instructions</h3><span class="tick"></span></div>
-<div class="muted">In English. The model does them in order; the run is a success only when it completes every one.</div>
-<div class="instr-list" id="instructionList"><div class="instr"><span class="instr-n">1</span><textarea id="instruction" rows="2" placeholder="Drive to the nearest tree and stop next to it."></textarea></div></div>
-<div class="row"><button type="button" id="addInstruction">+ Add instruction</button></div>
-<div class="sugg" id="instructionSugg"></div></li>
-<li class="step" id="step2"><div class="step-head"><span class="num">2</span><h3>Pick the model</h3><span class="tick"></span></div>
-<div class="models" id="models" role="radiogroup" aria-label="Model"></div></li>
-<li class="step" id="step3"><div class="step-head"><span class="num">3</span><h3>Connect the rover</h3><span class="tick"></span></div>
+<li class="step" id="step1"><div class="step-head"><span class="num">1</span><h3>Connect the rover</h3><span class="tick"></span></div>
 <div class="row"><label>Bot slug<input id="bot" placeholder="your-bot-slug"></label><button id="connectBtn" class="primary">Connect</button><button id="disconnectBtn" hidden>Disconnect</button></div>
 <div id="status" class="muted"></div></li>
-<li class="step" id="step4"><div class="step-head"><span class="num">4</span><h3>Start</h3><span class="tick"></span></div>
+<li class="step" id="step2"><div class="step-head"><span class="num">2</span><h3>Choose the two policies</h3><span class="tick"></span></div>
+<div class="muted">Two different models. Each drives the same instruction on its own ride: A first, then B.</div>
+<div class="pair"><div><h4>Policy A</h4><div class="models" id="modelsA" role="radiogroup" aria-label="Policy A"></div></div>
+<div><h4>Policy B</h4><div class="models" id="modelsB" role="radiogroup" aria-label="Policy B"></div></div></div></li>
+<li class="step" id="step3"><div class="step-head"><span class="num">3</span><h3>Write the instruction</h3><span class="tick"></span></div>
+<div class="muted">One instruction, in English. Both policies get exactly the same one.</div>
+<div class="instr-list" id="instructionList"><div class="instr"><span class="instr-n">1</span><textarea id="instruction" rows="2" placeholder="Drive to the nearest tree and stop next to it."></textarea></div></div>
+<div class="sugg" id="instructionSugg"></div>
+<label>Scene <span class="muted">(optional)</span><input id="abScene" placeholder="Garden, grass and dirt path, trees" spellcheck="false"></label></li>
+<li class="step" id="step4"><div class="step-head"><span class="num">4</span><h3>Run Policy A, reset, run Policy B</h3><span class="tick"></span></div>
 <div class="row limits"><label>Max steps<input id="maxSteps" type="number" min="5" max="200" step="1" value="60"></label>
 <label>Max minutes<input id="maxMinutes" type="number" min="1" max="60" step="1" value="10"></label></div>
-<div class="row"><button id="rideStart" class="primary big">Start</button><button id="rideStop" class="danger big" hidden>Stop and end ride</button></div>
-<div id="rideStatus" class="muted"></div></li>
+<div class="row"><button id="abStartA" class="primary big">Start Policy A</button><button id="abStartB" class="primary big" hidden>Start Policy B</button>
+<button id="abStop" class="danger big" hidden>Stop and end ride</button><button id="abDiscard" hidden>Discard comparison</button><button id="abRetry" hidden>Retry uploads</button></div>
+<div id="abStatus" class="muted"></div><div id="abUploads" class="muted"></div></li>
+<li class="step" id="step5"><div class="step-head"><span class="num">5</span><h3>Compare</h3><span class="tick"></span></div>
+<div id="step5body" hidden><div class="compare">
+<div class="side"><h4 id="abLabelA">Policy A</h4><div class="pick" role="radiogroup" aria-label="Policy A result"><button type="button" data-score-side="A" data-success="true">Success</button><button type="button" data-score-side="A" data-success="false">Failure</button></div>
+<div class="pick partial" id="abPartialRowA"><span class="muted">Progress</span><button type="button" data-partial-side="A" data-partial="0">0</button><button type="button" data-partial-side="A" data-partial="25">25</button><button type="button" data-partial-side="A" data-partial="50">50</button><button type="button" data-partial-side="A" data-partial="75">75</button><input id="abPartialA" type="number" min="0" max="100" step="5" aria-label="Policy A progress, 0 to 100"></div></div>
+<div class="side"><h4 id="abLabelB">Policy B</h4><div class="pick" role="radiogroup" aria-label="Policy B result"><button type="button" data-score-side="B" data-success="true">Success</button><button type="button" data-score-side="B" data-success="false">Failure</button></div>
+<div class="pick partial" id="abPartialRowB"><span class="muted">Progress</span><button type="button" data-partial-side="B" data-partial="0">0</button><button type="button" data-partial-side="B" data-partial="25">25</button><button type="button" data-partial-side="B" data-partial="50">50</button><button type="button" data-partial-side="B" data-partial="75">75</button><input id="abPartialB" type="number" min="0" max="100" step="5" aria-label="Policy B progress, 0 to 100"></div></div></div>
+<div class="row prefer"><span class="scoreLabel">Which was better?</span><div class="pick" role="radiogroup" aria-label="Preference"><button type="button" data-pref="A">Policy A</button><button type="button" data-pref="tie">Tie</button><button type="button" data-pref="B">Policy B</button></div></div>
+<label>Comment<textarea id="abComment" maxlength="4000" placeholder="What made one better? Where did each go wrong?"></textarea></label>
+<div class="row"><button id="abSubmit" class="primary big">Submit to the Router</button><span id="abSubmitStatus" role="status" aria-live="polite"></span></div></div></li>
 </ol>
 <div hidden><button id="list">List missions</button><select id="mission"><option value=""></option></select><select id="checkpoint"><option value="">last</option></select>
 <input type="hidden" id="track" value="open"><input type="hidden" id="execute" value="1"></div></section>"""
@@ -1496,15 +1671,6 @@ AI_RUN = r"""<section class="card ai" id="aiCard" hidden><div class="head"><h2>M
 <div class="aiFacts"><div class="aiHead"><b id="aiLabel"></b><span class="chip" id="aiState"></span></div>
 <div class="lead" id="aiDetail"></div><div class="figures" id="aiFigures"></div>
 <ol class="stages" id="aiStages"></ol><div><button id="aiStop" class="danger">Stop and end ride</button></div></div></div>
-<div class="aiScore" id="aiScore" hidden><h3>Score this drive</h3>
-<p class="muted" id="aiScoreNote">Watch the drive, then say how it went. The Router keeps the drive unpublished until an admin approves it.</p>
-<div class="scoreRow"><span class="scoreLabel">Result</span><div class="pick" id="aiSuccess" role="radiogroup" aria-label="Result">
-<button type="button" role="radio" data-success="true">Success: every instruction done</button><button type="button" role="radio" data-success="false">Failure</button></div></div>
-<div class="scoreRow" id="aiPartialRow"><span class="scoreLabel">Partial progress</span><div class="pick" id="aiPartial" role="radiogroup" aria-label="Partial progress">
-<button type="button" role="radio" data-partial="0">0</button><button type="button" role="radio" data-partial="25">25</button><button type="button" role="radio" data-partial="50">50</button><button type="button" role="radio" data-partial="75">75</button>
-<input id="aiPartialValue" type="number" min="0" max="100" step="5" inputmode="numeric" aria-label="Partial progress, 0 to 100"></div></div>
-<label class="scoreRow"><span class="scoreLabel">Comment</span><textarea id="aiComment" maxlength="4000" placeholder="What happened? Where did it go wrong?"></textarea></label>
-<div class="scoreActions"><button id="aiSend" class="primary" type="button">Send to the Router</button><span id="aiSendState" role="status" aria-live="polite"></span></div></div>
 <h3>Steps</h3><ol class="aiLog" id="aiLog"></ol></section>"""
 
 ROUTER_EVAL = r"""<section class="card" style="grid-column:1/-1"><details class="router-eval"><summary><h2>Router evaluation (A/B)</h2>
@@ -1685,12 +1851,19 @@ class Handler(BaseHTTPRequestHandler):
                     payload.get('max_steps'), payload.get('max_minutes'))})
             elif self.path == '/api/harness/stop':
                 self._json({'ok': self.operator.stop_harness('Stopped by the operator')})
-            elif self.path == '/api/harness/score':
-                self._json({'ok': True, 'send': self.operator.score_drive(
-                    str(payload.get('run_id', '')), payload.get('success'), payload.get('partial'),
-                    str(payload.get('comment', '')))})
-            elif self.path == '/api/harness/resend':
-                self._json({'ok': True, 'send': self.operator.resend_drive(str(payload.get('run_id', '')))})
+            elif self.path == '/api/ab/start':
+                self._json({'ok': True, 'ab': self.operator.ab_start(
+                    payload.get('model_a', ''), payload.get('model_b', ''), str(payload.get('instruction', '')),
+                    str(payload.get('scene', '')), payload.get('max_steps'), payload.get('max_minutes'))})
+            elif self.path == '/api/ab/run_b':
+                self._json({'ok': True, 'ab': self.operator.ab_run_b()})
+            elif self.path == '/api/ab/submit':
+                self._json({'ok': True, 'ab': self.operator.ab_submit(
+                    payload.get('scores'), payload.get('preference'), str(payload.get('comment', '')))})
+            elif self.path == '/api/ab/retry':
+                self._json({'ok': True, 'ab': self.operator.ab_retry_uploads()})
+            elif self.path == '/api/ab/discard':
+                self._json({'ok': True, 'ab': self.operator.ab_discard()})
             elif self.path == '/api/endpoints':
                 policy = payload.get('policy')
                 self._json(self.operator.set_endpoints(str(payload.get('router', '')),

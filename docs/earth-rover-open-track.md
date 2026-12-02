@@ -95,17 +95,46 @@ Each drive leaves a record in `<evaluation_dir>/ai-drives/<run_id>.json`:
 - the outcome and every step;
 - the camera recordings, in `<evaluation_dir>/ai-drives/<run_id>/front.mp4` and `rear.mp4`.
 
-### Recording, scoring and sending a drive
+### Open comparison: Policy A vs Policy B
 
-While the ride is open, the page records the front and rear cameras itself, from the frames the link already decodes, so nothing waits for the FrodoBots recording. Each camera is written at a fixed 10 fps (H.264 MP4, native resolution): frame `i` shows the rover at the recording's `first_frame_at + i / 10`. When a stream stalls, its last frame repeats; the record counts how many frames were new. Recording needs ffmpeg and `recording: true` in the robot config; with it on, the page also captures the rear camera, though no model reads it.
+The `/open` page runs Open track comparisons with models it drives itself, and the result counts on the Router's Open
+leaderboard:
 
-When the drive ends, **Score this drive** appears under the model run. One model per drive:
-1. **Result:** Success (every instruction done) or Failure.
-2. **Partial progress** (failures only): 0–100.
-3. **Comment:** what happened.
-4. **Send to the Router.**
+1. **Connect the rover:** bot slug and Connect.
+2. **Choose the two policies:** two different models from the list (`MODELS`).
+3. **Write the instruction:** one instruction for both, and optionally the scene.
+4. **Run Policy A, reset, run Policy B.**
+   - **Start Policy A** creates the comparison on the Router with the chosen pair (`deployment_ids`, A first), opens a ride (start_ride), lets model A drive, and ends the ride (end_ride).
+   - Then, with no ride open, drive the rover back to where it started with the d-pad.
+   - **Start Policy B** does the same with model B and the same instruction.
+5. **Compare:** each run's result (success, or failure with progress 0–100), which run was better (A, B or tie), and a comment. **Submit to the Router** posts the result, and the comparison counts on the leaderboard at once.
 
-The page then registers the drive on the Router as an individual drive (`POST /api/eval/individual`, client token), uploads both recordings, and submits it. The Router adds the FrodoBots ride's GPS track and drive commands, and keeps the drive unpublished until a Router admin approves it. A failed send keeps the score; **Send again** repeats it, and every step is idempotent. The score and the Router's drive id are written into the drive's record. A drive that opened no ride, or has no recording, cannot be sent.
+The Router serves the two runs as an ordinary Open assignment with local inference. Each run is started and finished over the Router's local control WebSocket, with heartbeats while the model drives. Each model must be registered on the Router as an Open deployment with revision `rover-v3` that this client may use (`GET /api/eval/deployments/available`). **Discard comparison** aborts it on the Router.
+
+### What each run keeps
+
+While a run's ride is open, the page records at a fixed 10 Hz, from what the link already receives:
+- both cameras, scaled to 640×480;
+- the rover's whole live report;
+- the command the model holds.
+
+After the ride, in the background, the page:
+- uploads both videos to the run (required before the result can be submitted);
+- builds the run's LeRobot v3.0 dataset and uploads it through the Router's run dataset route;
+- tells the Router which FrodoBots ride the run drove on (`POST /api/eval/runs/{run}/source`). The Router then keeps that ride's GPS, IMU and drive commands next to the run.
+
+The dataset follows the RoboColosseum Earth Rover datasets (LeRobot's `earthrover_mini_plus` schema):
+- **`action`:** `[linear_velocity, angular_velocity]`.
+- **`observation.state`:** 22 values from the rover's reports. Fields a report lacks are 0.
+- **`extra.gps`:** float64 latitude, longitude and altitude.
+- **`extra.gps_quality`:** the fix's age.
+- **`extra.position_m`:** metres east and north of where the run started.
+- **`extra.goal_gps` and `extra.goal_m`:** the run's final position, since a prompt has no navigation goal.
+- **`extra.camera_valid`, `extra.capture_time_ms`, `extra.bot_index` and `extra.control_age_s`.**
+
+The Router's route fixes the robot type and the video keys (`observation.images.front_image` / `rear_image`). `meta/colosseum.json` records how they map to the published names.
+
+Locally, each run is kept in `<evaluation_dir>/ai-drives/<run_id>/`: the two videos, `rows.json.gz` (the 10 Hz record) and `lerobot/`. If an upload fails, **Retry uploads** repeats it from those files.
 
 The Router's A/B evaluation is separate. It is folded under **Router evaluation (A/B)** at the bottom of the page.
 

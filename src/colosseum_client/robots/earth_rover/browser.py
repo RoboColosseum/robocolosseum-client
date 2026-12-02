@@ -21,7 +21,7 @@ import numpy as np
 from PIL import Image
 
 from ...navigation import FRONT_CAMERA, REAR_CAMERA
-from .telemetry import TelemetryStore, parse_report
+from .telemetry import TelemetryStore, parse_report, report_object
 from .video import FrameStore
 
 VENDOR = Path(__file__).parent / 'vendor'
@@ -160,7 +160,7 @@ class BrowserTransport:
 
     def _on_report(self, text):
         try:
-            self.telemetry.update(parse_report(text))
+            self.telemetry.update(parse_report(text), report=report_object(text))
         except (ValueError, UnicodeDecodeError) as exc:
             self.errors.append(f'report: {type(exc).__name__}')
 

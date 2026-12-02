@@ -65,7 +65,10 @@ class EvalAPI:
             headers={'Authorization': f'Bearer {config.token}', 'X-Colosseum-Institution': quote(config.institution.strip(),safe='')}, timeout=30, trust_env=False, verify=ssl.create_default_context())
 
     def request(self, method, path, body=None):
-        if method.upper() == 'POST' and path == '/next' and getattr(self.config, 'llm_api_urls', []):
+        # Declare the configured LLM providers unless the caller already declared its own (a client that runs the
+        # models itself, such as the rover operator page, knows which providers it serves).
+        if (method.upper() == 'POST' and path == '/next' and getattr(self.config, 'llm_api_urls', [])
+                and 'llm_providers' not in (body or {})):
             body = {**body, 'llm_api_urls': self.config.llm_api_urls,
                     'llm_providers': self.config.llm_providers}
         response = self.client.request(method, '/api/eval' + path, json=body,
