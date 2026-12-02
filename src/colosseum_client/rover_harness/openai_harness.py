@@ -60,7 +60,7 @@ class OpenAIHarness(Harness):
         except openai.AuthenticationError as exc:
             raise HarnessError(f'OpenAI rejected {self.env_key}: {exc.message}'[:300]) from exc
         except openai.RateLimitError as exc:
-            # Santi's guide: on a 429, report it and stop; do not top up credits.
+            # On a 429 (rate limit or no credits), report it and stop; never top up credits from here.
             raise HarnessError('OpenAI rate limit or quota exhausted (429): stopped. Do not top up credits; '
                                'tell the team.') from exc
         except openai.BadRequestError as exc:
