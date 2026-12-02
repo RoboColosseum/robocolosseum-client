@@ -240,3 +240,22 @@ def test_invalid_bot(tmp_path, setting):
     path.write_text('url: ws://localhost\ntoken: test\ncameras: {head_image: "123"}\n' + setting)
     with pytest.raises(ValueError):
         RobotClientConfig.from_yaml(path)
+
+
+def test_router_url_comes_from_the_environment_when_the_config_has_none(tmp_path, monkeypatch):
+    path = tmp_path / "robot.yaml"
+    path.write_text("token: test\ntest: true\n")
+    monkeypatch.setenv("ROBOCOLOSSEUM_ROUTER_URL", "https://router.example.com/admin/overview")
+    assert RobotClientConfig.from_yaml(path).url == "wss://router.example.com"  # the browser address works too
+    monkeypatch.setenv("ROBOCOLOSSEUM_ROUTER_URL", "ws://localhost:8443")
+    assert RobotClientConfig.from_yaml(path).url == "ws://localhost:8443"
+    path.write_text("router_url: wss://router.example.com:8443\ntoken: test\ntest: true\n")
+    assert RobotClientConfig.from_yaml(path).url == "wss://router.example.com:8443"  # the config wins
+
+
+def test_missing_router_url_names_the_environment_variable(tmp_path, monkeypatch):
+    path = tmp_path / "robot.yaml"
+    path.write_text("token: test\ntest: true\n")
+    monkeypatch.delenv("ROBOCOLOSSEUM_ROUTER_URL", raising=False)
+    with pytest.raises(ValueError, match="ROBOCOLOSSEUM_ROUTER_URL"):
+        RobotClientConfig.from_yaml(path)

@@ -80,8 +80,9 @@ drivers must clean up their own partially opened resources if construction fails
 
 The HTTP base URL is derived from `router_url`: `wss://host:port` becomes
 `https://host:port`, and `ws://host:port` becomes `http://host:port`. Set `api_url`
-only when the HTTP API uses a different address. For the example configuration,
-the base URL is `https://robocolosseum-api.onrender.com`.
+only when the HTTP API uses a different address. When the config has no `router_url`,
+the Client reads it from the `ROBOCOLOSSEUM_ROUTER_URL` environment variable (a `wss://`
+URL or the Router's `https://` address).
 
 Evaluation requests use the Client token and its bound institution:
 
@@ -395,6 +396,7 @@ field is sent only when set, so older Routers keep working.
 
 Keep the existing `cameras`, `robot_type`, adapter and control settings in that same
 file. `url` remains a supported alias for `router_url`; conflicting values are rejected.
+Without either, the Client uses `ROBOCOLOSSEUM_ROUTER_URL` from the environment.
 `--track` overrides config; resume uses the saved assignment's track and metadata.
 With track and scene set, Open asks only for the instruction before setup confirmation;
 Fine-tuning asks for the task. Scoring remains interactive. Scene/evaluator are saved

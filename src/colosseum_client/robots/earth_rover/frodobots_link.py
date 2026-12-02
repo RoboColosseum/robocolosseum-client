@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 
 from ...navigation import FRONT_CAMERA
-from .session import DEFAULT_API_URL, FrodobotsSession
+from .session import FrodobotsSession
 
 STOP_BUDGET_S = 10.0
 # ``end_ride`` queues a shadow write that clears the rover's channel. It lands a moment later and would knock the
@@ -32,7 +32,7 @@ class FrodobotsRoverLink:
         if self.transport not in ('browser', 'native'):
             raise ValueError("adapter_config.transport must be 'browser' or 'native'")
         self.session = FrodobotsSession(settings['sdk_token'], settings['bot_slug'], settings.get('mission_slug') or '',
-                                        api_url=settings.get('frodobots_api_url', DEFAULT_API_URL))
+                                        api_url=settings.get('frodobots_api_url'))
         self.cameras = list(cameras)
         self.size = size
         self.first_frame_timeout = float(settings.get('first_frame_timeout_s', 15))

@@ -18,7 +18,7 @@ Rover comparisons are **not blind**: the operator picks what to evaluate. Each s
 
 ## Before a session
 - **Router and Policy Server URLs.** Paste them in the **Router and model** section of the page and press **Apply**; no config edit or restart is needed.
-  - Router: a browser address (`https://robocolosseum-api.onrender.com`, any path is dropped), a `wss://` URL, or a bare host. It becomes the Client's `wss://` Router URL; `http://` becomes `ws://`.
+  - Router: a browser address (`https://router.example.com`, any path is dropped), a `wss://` URL, or a bare host. It becomes the Client's `wss://` Router URL; `http://` becomes `ws://`.
   - Policy Server: the local `colosseum-policy-local` that loads the models, for example `ws://127.0.0.1:8010` (a bare `host:port` gets `ws://`). Leave it empty for remote inference (the Fine-tune track's default).
   - The change is refused while a session runs. It lasts until the page process restarts; `robot.yaml` stays the default.
   - The section also shows whether a client token is set and which LLM providers have keys, so a missing key is visible before starting.
@@ -30,6 +30,8 @@ Rover comparisons are **not blind**: the operator picks what to evaluate. Each s
   ANTHROPIC_API_KEY=...
   FRODOBOTS_SDK_TOKEN=...
   COLOSSEUM_CLIENT_TOKEN=...   # optional: used when robot.yaml has no real token
+  ROBOCOLOSSEUM_ROUTER_URL=... # the Router address, used when robot.yaml has no router_url
+  FRODOBOTS_API_URL=...        # the FrodoBots API base URL, used when adapter_config has no frodobots_api_url
   ```
 
   `colosseum-rover-ui --env-file PATH` loads it (default `./.env`) before reading the config. Variables already set in the shell win, and values are never printed. A session refuses to start without a client token.

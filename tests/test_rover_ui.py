@@ -433,9 +433,9 @@ def state_url_port(call):
 
 
 @pytest.mark.parametrize('pasted,expected', [
-    ('https://robocolosseum-api.onrender.com/admin/overview', 'wss://robocolosseum-api.onrender.com'),
+    ('https://router.example.com/admin/overview', 'wss://router.example.com'),
     ('http://10.0.0.5:8443', 'ws://10.0.0.5:8443'),
-    ('robocolosseum-api.onrender.com', 'wss://robocolosseum-api.onrender.com'),
+    ('router.example.com', 'wss://router.example.com'),
     ('wss://router.example.com/ws', 'wss://router.example.com/ws'),
     ('  wss://router.example.com/  ', 'wss://router.example.com'),
 ])
@@ -484,20 +484,20 @@ def test_endpoints_are_set_from_the_page_and_shown_in_state(page):
     operator, call = page
     current = state(call)['endpoints']
     assert current['router_url'] == 'ws://localhost' and current['client_token'] is True
-    status, body = call('/api/endpoints', {'router': 'https://robocolosseum-api.onrender.com/admin',
+    status, body = call('/api/endpoints', {'router': 'https://router.example.com/admin',
                                            'policy': '127.0.0.1:8010'})
     data = json.loads(body)
     assert status == 200
-    assert data['router_url'] == 'wss://robocolosseum-api.onrender.com'
-    assert data['api_url'] == 'https://robocolosseum-api.onrender.com'
+    assert data['router_url'] == 'wss://router.example.com'
+    assert data['api_url'] == 'https://router.example.com'
     assert data['policy_server_url'] == 'ws://127.0.0.1:8010'
     assert set(data) >= {'router_url', 'api_url', 'policy_server_url', 'client_token', 'llm_providers'}
     shown = state(call)
-    assert shown['endpoints']['router_url'] == 'wss://robocolosseum-api.onrender.com'
-    assert shown['api_url'] == 'https://robocolosseum-api.onrender.com'
-    assert operator.config.url == 'wss://robocolosseum-api.onrender.com'
+    assert shown['endpoints']['router_url'] == 'wss://router.example.com'
+    assert shown['api_url'] == 'https://router.example.com'
+    assert operator.config.url == 'wss://router.example.com'
     # Clearing the Policy Server goes back to remote inference.
-    data = json.loads(call('/api/endpoints', {'router': 'wss://robocolosseum-api.onrender.com', 'policy': ''})[1])
+    data = json.loads(call('/api/endpoints', {'router': 'wss://router.example.com', 'policy': ''})[1])
     assert data['policy_server_url'] == ''
 
 
@@ -507,7 +507,7 @@ def test_endpoints_refuse_a_bad_url_or_a_running_session(page, monkeypatch):
     assert status == 409 and json.loads(body)['error']
     assert operator.config.url == 'ws://localhost'
     monkeypatch.setattr(operator, 'running', lambda: True)
-    status, body = call('/api/endpoints', {'router': 'https://robocolosseum-api.onrender.com', 'policy': ''})
+    status, body = call('/api/endpoints', {'router': 'https://router.example.com', 'policy': ''})
     assert status == 409 and 'Stop the session' in json.loads(body)['error']
     assert operator.config.url == 'ws://localhost'
 

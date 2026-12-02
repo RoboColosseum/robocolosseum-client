@@ -229,10 +229,10 @@ def rover_session(config):
     settings = config.adapter_config
     if config.test or settings.get('link', 'frodobots') != 'frodobots':
         return None
-    from .robots.earth_rover.session import DEFAULT_API_URL, FrodobotsSession
+    from .robots.earth_rover.session import FrodobotsSession
     from .robots.earth_rover_mini_plus import resolve_secret
     return FrodobotsSession(resolve_secret(settings.get('sdk_token')), settings.get('bot_slug'),
-                            api_url=settings.get('frodobots_api_url', DEFAULT_API_URL))
+                            api_url=settings.get('frodobots_api_url'))
 
 
 def select_rover_mission(config, session):

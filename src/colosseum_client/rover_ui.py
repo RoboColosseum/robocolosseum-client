@@ -134,8 +134,9 @@ def policy_server_url(text):
 def load_env_file(path):
     """KEY=VALUE lines from a .env file into os.environ (variables already set win); returns the names loaded.
 
-    The client's .env holds OPENAI_API_KEY, ANTHROPIC_API_KEY, FRODOBOTS_SDK_TOKEN and COLOSSEUM_CLIENT_TOKEN, so
-    robot.yaml only names them (env:OPENAI_API_KEY). Values are never printed.
+    The client's .env holds the provider keys (OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY), FRODOBOTS_SDK_TOKEN,
+    COLOSSEUM_CLIENT_TOKEN and the service addresses (ROBOCOLOSSEUM_ROUTER_URL, FRODOBOTS_API_URL), so robot.yaml only
+    names them (env:OPENAI_API_KEY) or leaves them out. Values are never printed.
     """
     path = Path(path)
     if not path.is_file():
@@ -1361,7 +1362,7 @@ AI_RUN = r"""<section class="card ai" id="aiCard" hidden><div class="head"><h2>M
 
 ROUTER_EVAL = r"""<section class="card" style="grid-column:1/-1"><details class="router-eval"><summary><h2>Router evaluation (A/B)</h2>
 <span class="muted">Official Open track comparisons: the Router picks two models, a local Policy Server runs them, you score both. Needs the client token.</span></summary>
-<div class="inner"><div class="row"><label>Router URL<input id="routerUrl" placeholder="https://robocolosseum-api.onrender.com" spellcheck="false" autocomplete="off"></label></div>
+<div class="inner"><div class="row"><label>Router URL<input id="routerUrl" placeholder="https://router.example.com" spellcheck="false" autocomplete="off"></label></div>
 <div class="row"><label>Policy Server<input id="policyUrl" placeholder="{{POLICY_PLACEHOLDER}}" spellcheck="false" autocomplete="off"></label><button id="applyEndpoints">Apply</button></div>
 <div id="endpointInfo" class="muted"></div><div class="muted"><small>{{POLICY_HINT}}</small></div>
 <label>Scene<input id="scene" placeholder="Plaza, paved, pedestrians, planters with kerbs" spellcheck="false"></label>
@@ -1370,7 +1371,7 @@ ROUTER_EVAL = r"""<section class="card" style="grid-column:1/-1"><details class=
 
 FINE_SETUP = r"""<section class="card" id="connect"><h2>1 · Router, model and rover</h2>
 <h3>Router and model</h3>
-<div class="row"><label>Router URL<input id="routerUrl" placeholder="https://robocolosseum-api.onrender.com" spellcheck="false" autocomplete="off"></label></div>
+<div class="row"><label>Router URL<input id="routerUrl" placeholder="https://router.example.com" spellcheck="false" autocomplete="off"></label></div>
 <div class="row"><label>Policy Server (the model)<input id="policyUrl" placeholder="{{POLICY_PLACEHOLDER}}" spellcheck="false" autocomplete="off"></label><button id="applyEndpoints">Apply</button></div>
 <div id="endpointInfo" class="muted"></div><div class="muted"><small>{{POLICY_HINT}}</small></div>
 <h3>Rover</h3>
@@ -1586,8 +1587,8 @@ def main():
     parser.add_argument('--port', type=int, default=8770)
     parser.add_argument('--no-browser', action='store_true')
     parser.add_argument('--env-file', default='.env',
-                        help='KEY=VALUE file loaded before the config (default ./.env): OPENAI_API_KEY, ANTHROPIC_API_KEY, '
-                             'FRODOBOTS_SDK_TOKEN, COLOSSEUM_CLIENT_TOKEN; robot.yaml names them with env:')
+                        help='KEY=VALUE file loaded before the config (default ./.env): provider keys, FRODOBOTS_SDK_TOKEN, '
+                             'COLOSSEUM_CLIENT_TOKEN, ROBOCOLOSSEUM_ROUTER_URL, FRODOBOTS_API_URL')
     parser.add_argument('--track', choices=sorted(TRACK_PAGES), help='open this track\'s page instead of the landing page')
     args = parser.parse_args()
     loaded = load_env_file(args.env_file)

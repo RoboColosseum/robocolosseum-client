@@ -13,11 +13,12 @@ raised as ``MissionRequired`` so the caller can retry on a mission.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import time
 
 import httpx
 
-DEFAULT_API_URL = 'https://frodobots-web-api.onrender.com/api/v1'
+API_URL_ENV = 'FRODOBOTS_API_URL'  # the FrodoBots API base URL (ending in /api/v1) lives in .env, not in the code
 TOKEN_LIFETIME_S = 6 * 3600  # Backend privilege expiry; re-run start_ride before it passes.
 REQUIRED_KEYS = ('APP_ID', 'CHANNEL_NAME', 'USERID', 'RTC_TOKEN', 'RTM_TOKEN', 'BOT_UID')
 ROBOCOLOSSEUM_FIELDS = ('model', 'prompt', 'run_id')
@@ -58,13 +59,23 @@ class RideCredentials:
         return {'appid': self.app_id, 'channel': self.channel, 'uid': self.spectator_user_id, 'rtcToken': self.spectator_rtc_token}
 
 
+def frodobots_api_url(value=None):
+    """The FrodoBots API base URL: the config's value, else FRODOBOTS_API_URL from the environment."""
+    url = (value or os.environ.get(API_URL_ENV, '')).strip()
+    if not url:
+        raise ValueError(f'Set {API_URL_ENV} in .env (the FrodoBots API base URL) or adapter_config.frodobots_api_url')
+    if not url.startswith(('https://', 'http://')):
+        raise ValueError(f'The FrodoBots API URL must start with https:// or http://, got {url!r}')
+    return url
+
+
 class FrodobotsSession:
-    def __init__(self, token, bot_slug, mission_slug='', *, api_url=DEFAULT_API_URL, timeout=30, transport=None):
+    def __init__(self, token, bot_slug, mission_slug='', *, api_url=None, timeout=30, transport=None):
         if not token or not bot_slug:
             raise ValueError('sdk_token and bot_slug are required')
         self.bot_slug = bot_slug
         self.mission_slug = mission_slug or ''
-        self.http = httpx.Client(base_url=api_url.rstrip('/'), timeout=timeout, trust_env=False,
+        self.http = httpx.Client(base_url=frodobots_api_url(api_url).rstrip('/'), timeout=timeout, trust_env=False,
                                  headers={'Authorization': f'Bearer {token}'}, transport=transport)
         self.credentials = None
         self.prompt_ride = False  # a ride opened with RoboColosseum fields and no mission

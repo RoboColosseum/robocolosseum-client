@@ -1,11 +1,27 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 import re
 from pathlib import Path
 from typing import Any, Mapping
 
 import yaml
+
+ROUTER_URL_ENV = "ROBOCOLOSSEUM_ROUTER_URL"
+
+
+def router_url_from_env() -> str:
+    """The Router's WebSocket URL from ROBOCOLOSSEUM_ROUTER_URL, or "" when unset.
+
+    The variable may hold the browser address (https://host, any path dropped) or the wss:// URL itself.
+    """
+    from urllib.parse import urlsplit, urlunsplit
+    text = os.environ.get(ROUTER_URL_ENV, "").strip()
+    parts = urlsplit(text)
+    if parts.scheme in ("https", "http") and parts.netloc:
+        return urlunsplit(("wss" if parts.scheme == "https" else "ws", parts.netloc, "", "", ""))
+    return text
 
 
 @dataclass(frozen=True)
@@ -104,6 +120,8 @@ class RobotClientConfig:
             if "url" in value and value["url"] != value["router_url"]:
                 raise ValueError("url and router_url disagree")
             value["url"] = value.pop("router_url")
+        if "url" not in value and router_url_from_env():
+            value["url"] = router_url_from_env()  # the Router address lives in .env, not in the config
         raw_track = value.get("track", "")
         if type(raw_track) not in (str, int) or raw_track not in ("", 1, 2, "open", "fine-tuning"):
             raise ValueError("track must be 1 (Open) or 2 (Fine-tuning)")
@@ -136,7 +154,8 @@ class RobotClientConfig:
         if unknown:
             raise ValueError(f"robot config contains unsupported keys: {', '.join(sorted(unknown))}")
         if missing:
-            raise ValueError(f"robot config is missing: {', '.join(sorted(missing))}")
+            hint = f" (set router_url in the config or {ROUTER_URL_ENV} in the environment)" if "url" in missing else ""
+            raise ValueError(f"robot config is missing: {', '.join(sorted(missing))}{hint}")
         if not isinstance(value["url"], str) or not value["url"].startswith(("ws://", "wss://")):
             raise ValueError("url must use ws:// or wss://")
         if not isinstance(value["token"], str) or not value["token"]:

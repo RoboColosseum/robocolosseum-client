@@ -11,6 +11,8 @@ import pyarrow.parquet as pq
 import pytest
 from PIL import Image
 
+API = 'https://api.example/api/v1'  # a FrodoBots API base URL for links built in tests
+
 from colosseum_client import adapters, evaluation as e
 from colosseum_client import colosseum_pb2 as pb
 from colosseum_client.lerobot_export import export_trial
@@ -447,7 +449,7 @@ def test_a_ride_carries_the_robocolosseum_fields_and_a_prompt_ride_needs_no_miss
 def test_a_refused_ride_keeps_the_preview_connection():
     from colosseum_client.robots.earth_rover.frodobots_link import FrodobotsRoverLink
     from colosseum_client.robots.earth_rover.session import MissionRequired
-    link = FrodobotsRoverLink({'sdk_token': 't', 'bot_slug': 'frodobot_x'}, ['front_image'], (512, 288))
+    link = FrodobotsRoverLink({'sdk_token': 't', 'bot_slug': 'frodobot_x', 'frodobots_api_url': API}, ['front_image'], (512, 288))
     torn = []
     link._teardown_media = lambda: torn.append(True)
     link.started = True
@@ -584,7 +586,7 @@ def test_frodobots_link_switches_between_preview_and_ride(monkeypatch):
     monkeypatch.setattr(video_module, 'AgoraVideo', Video)
     monkeypatch.setattr(telemetry_module, 'RtmTelemetry', Telemetry)
     monkeypatch.setattr(commands_module, 'RtmRestSender', Sender)
-    link = module.FrodobotsRoverLink({'sdk_token': 'secret', 'bot_slug': 'frodobot_x', 'first_frame_timeout_s': 1, 'transport': 'native'},
+    link = module.FrodobotsRoverLink({'sdk_token': 'secret', 'bot_slug': 'frodobot_x', 'frodobots_api_url': API, 'first_frame_timeout_s': 1, 'transport': 'native'},
                                      ['front_image'], (2, 2))
     link.session = FrodobotsSession('secret', 'frodobot_x', api_url='https://api.example/api/v1', transport=httpx.MockTransport(handler))
     link.start()  # preview
@@ -644,7 +646,7 @@ def test_end_trial_waits_out_the_ride_release_and_retries_the_preview(monkeypatc
     from colosseum_client.robots.earth_rover import frodobots_link as module
     monkeypatch.setattr(module, 'PREVIEW_RESTORE_DELAY_S', 0.0)
     calls = []
-    link = module.FrodobotsRoverLink({'sdk_token': 'secret', 'bot_slug': 'frodobot_x'}, ['front_image'], (2, 2))
+    link = module.FrodobotsRoverLink({'sdk_token': 'secret', 'bot_slug': 'frodobot_x', 'frodobots_api_url': API}, ['front_image'], (2, 2))
     link.session = SimpleNamespace(mission_slug='plaza', end_ride=lambda: calls.append('end_ride'))
     link.started = True
     monkeypatch.setattr(link, 'stop', lambda confirm=True: True)
@@ -675,7 +677,7 @@ def test_keep_ride_after_trial_leaves_the_ride_open_on_close():
     from colosseum_client.robots.earth_rover import frodobots_link as module
     for keep, expected in ((False, ['end_ride']), (True, [])):
         calls = []
-        settings = {'sdk_token': 'secret', 'bot_slug': 'frodobot_x', 'keep_ride_after_trial': keep}
+        settings = {'sdk_token': 'secret', 'bot_slug': 'frodobot_x', 'frodobots_api_url': API, 'keep_ride_after_trial': keep}
         link = module.FrodobotsRoverLink(settings, ['front_image'], (2, 2))
         link.session = SimpleNamespace(mission_slug='plaza', end_ride=lambda: calls.append('end_ride'),
                                        close=lambda: calls.append('close'))
@@ -688,7 +690,7 @@ def test_keep_ride_after_trial_stays_on_the_ride_between_trials(tmp_path, monkey
     """The operator page ends trials with end_trial: keeping the ride keeps its video for the drive back."""
     from colosseum_client.robots.earth_rover import frodobots_link as module
     calls = []
-    settings = {'sdk_token': 'secret', 'bot_slug': 'frodobot_x', 'keep_ride_after_trial': True}
+    settings = {'sdk_token': 'secret', 'bot_slug': 'frodobot_x', 'frodobots_api_url': API, 'keep_ride_after_trial': True}
     link = module.FrodobotsRoverLink(settings, ['front_image'], (2, 2))
     link.session = SimpleNamespace(mission_slug='plaza', end_ride=lambda: calls.append('end_ride'))
     link.started = True
@@ -726,3 +728,20 @@ def test_simulated_rover_turns_left_on_positive_angular():
     link._updated -= 1.0
     link.send(1.0, 0.0)  # heading north-west: latitude and longitude both move, longitude decreases
     assert link.state['latitude'] > 37.0 and link.state['longitude'] < -122.0
+
+
+def test_frodobots_api_url_comes_from_the_environment(monkeypatch):
+    import httpx
+    from colosseum_client.robots.earth_rover.session import FrodobotsSession
+    seen = []
+    transport = httpx.MockTransport(lambda request: seen.append(str(request.url)) or httpx.Response(
+        200, json={'APP_ID': 'app', 'CHANNEL_NAME': 'c', 'USERID': 1, 'RTC_TOKEN': 'r', 'RTM_TOKEN': 'm', 'BOT_UID': 'b'}))
+    monkeypatch.setenv('FRODOBOTS_API_URL', 'https://env.example/api/v1')
+    FrodobotsSession('secret', 'frodobot_x', transport=transport).start_ride()
+    FrodobotsSession('secret', 'frodobot_x', api_url='https://config.example/api/v1', transport=transport).start_ride()
+    assert seen == ['https://env.example/api/v1/sdk/token', 'https://config.example/api/v1/sdk/token']  # the config wins
+    monkeypatch.delenv('FRODOBOTS_API_URL')
+    with pytest.raises(ValueError, match='FRODOBOTS_API_URL'):
+        FrodobotsSession('secret', 'frodobot_x', transport=transport)
+    with pytest.raises(ValueError, match='https://'):
+        FrodobotsSession('secret', 'frodobot_x', api_url='frodobots.example', transport=transport)
