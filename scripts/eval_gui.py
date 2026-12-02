@@ -442,24 +442,86 @@ def check_router():
 
 # provider -> (label, variable in the keys file)
 PROVIDERS = {'openai': ('OpenAI · GPT', 'OPENAI_API_KEY'), 'xai': ('xAI · Grok', 'XAI_API_KEY'),
-             'anthropic': ('Anthropic · Claude', 'ANTHROPIC_API_KEY')}
+             'anthropic': ('Anthropic · Claude', 'ANTHROPIC_API_KEY'),
+             'google': ('Google · Gemini', 'GEMINI_API_KEY'),
+             'dream': ('Dream Labs · Dream-1', 'DREAM_API_KEY')}
+# Older names still read from the keys file (the Gemini key used to be saved as GOOGLE_API_KEY).
+KEY_ALIASES = {'GEMINI_API_KEY': ('GOOGLE_API_KEY',)}
+# Keys the Client hands to the Policy Server per trial (llm_api_keys). The Dream key is not one: the
+# Policy Server's Dream SDK reads it itself, from DREAM_API_KEY or ~/.dreamlabs/credentials.
+LLM_PROVIDERS = ('openai', 'xai', 'anthropic', 'google')
+# The Dream SDK's credentials file: $DREAM_CREDENTIALS when set, as the SDK resolves it, else its default.
+DREAM_CREDENTIALS = Path(os.path.expanduser(os.environ.get('DREAM_CREDENTIALS', '').strip()
+                                            or '~/.dreamlabs/credentials'))
 KEYS = {}        # provider -> key, loaded from --llm-keys
 KEY_OK = set()   # providers whose key passed the last verification
 CLAUDE_LOGIN = [False]  # Claude runs on the Claude Code login (no Anthropic key saved) and it works
 
 
-def llm_policies():
-    """Whether the Policy Server config serves any cloud LLM policy (they are the ones that need API keys)."""
+def server_models():
+    """The models of the Policy Server config, or None when it cannot be read."""
     try:
         raw = yaml.safe_load((ARGS.server_dir / ARGS.server_config).read_text()) or {}
     except OSError:
-        return True
-    return any(m.get('model_type', 'vla') != 'vla' for m in raw.get('models') or [])
+        return None
+    return raw.get('models') or []
+
+
+def llm_policies():
+    """Whether the Policy Server config serves any cloud LLM policy (they are the ones that need API keys)."""
+    models = server_models()
+    return True if models is None else any(m.get('model_type', 'vla') != 'vla' for m in models)
+
+
+def needed_providers():
+    """Providers whose key a model in the Policy Server config needs: an LLM by its name prefix, Dream-1 by
+    its dreamlabs backend. All of them when the config cannot be read."""
+    from colosseum_client.llm_credentials import model_provider
+    models = server_models()
+    if models is None:
+        return set(PROVIDERS)
+    needed = set()
+    for m in models:
+        if (m.get('backend_options') or {}).get('backend') == 'dreamlabs':
+            needed.add('dream')
+        elif m.get('model_type', 'vla') != 'vla' and model_provider(str(m.get('name', ''))):
+            needed.add(model_provider(str(m.get('name', ''))))
+    return needed
+
+
+def dream_platform_url():
+    """Dream's platform URL as its SDK resolves it: the environment, then the credentials file, then production."""
+    url = os.environ.get('DREAM_API_URL') or source_env(DREAM_CREDENTIALS).get('DREAM_API_URL')
+    return (url or 'https://platform.dreamlabs.ai').rstrip('/')
+
+
+def save_dream_credentials(key):
+    """Put the key in the Dream SDK's credentials file (owner-only), keeping its other lines (e.g. URLs)."""
+    lines = [ln for ln in (DREAM_CREDENTIALS.read_text().splitlines() if DREAM_CREDENTIALS.exists() else [])
+             if not re.match(r'\s*(export\s+)?DREAM_API_KEY=', ln)]
+    lines.append(f'DREAM_API_KEY={shlex.quote(key)}')  # source_env reads it with bash; the SDK strips the quotes
+    DREAM_CREDENTIALS.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(DREAM_CREDENTIALS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    os.chmod(DREAM_CREDENTIALS, 0o600)
 
 
 def verify_key(provider, key):
     """List models with the key: proves it is accepted without spending tokens. Returns (ok, message)."""
     try:
+        if provider == 'google':
+            r = httpx.get('https://generativelanguage.googleapis.com/v1beta/models', params={'pageSize': 1},
+                          headers={'x-goog-api-key': key}, timeout=20)
+            if r.status_code in (400, 401, 403):  # Google answers an invalid key with 400 API_KEY_INVALID
+                return False, 'rejected'
+            return (True, 'works') if r.is_success else (False, f'error {r.status_code}')
+        if provider == 'dream':
+            r = httpx.get(dream_platform_url() + '/v1/models', headers={'Authorization': f'Bearer {key}'},
+                          timeout=20)
+            if r.status_code in (401, 403):
+                return False, 'rejected'
+            return (True, 'works') if r.is_success else (False, f'error {r.status_code}')
         if provider == 'anthropic':
             import anthropic
             try:
@@ -500,13 +562,14 @@ def check_keys():
             S.touch()
         return S.set_check('keys', 'ok', 'Not needed offline: cloud LLM policies are left out.')
     S.set_check('keys', 'running', 'Checking each API key with its provider…')
-    needed = llm_policies()
+    needed = llm_policies() or 'dream' in needed_providers()
+    required = needed_providers()  # providers a model in the Policy Server config needs
     rows, problems = [], []
     CLAUDE_LOGIN[0] = False
     for provider, (label, _) in PROVIDERS.items():
         key = KEYS.get(provider, '')
-        if not key and not needed and provider != 'anthropic':
-            continue  # no LLM policy to serve; only Claude matters, for the review feedback
+        if not key and provider not in required and provider != 'anthropic':
+            continue  # no policy here needs it; Claude always matters, for the review feedback
         ok, msg = verify_key(provider, key) if key else (False, 'missing')
         (KEY_OK.add if ok else KEY_OK.discard)(provider)
         shown = 'API key' if key else ''  # how it authenticates; no part of a key leaves this process
@@ -514,7 +577,7 @@ def check_keys():
             ok, msg = claude_login()
             CLAUDE_LOGIN[0], shown = ok, 'Claude Code login'
         rows.append({'provider': provider, 'label': label, 'ok': ok, 'msg': msg, 'source': shown})
-        if not ok:
+        if not ok and provider in required:
             problems.append(f'{label}: {msg}' if shown == 'Claude Code login' else f'{label} key {msg}')
     with S.lock:
         S.keys = rows
@@ -522,8 +585,9 @@ def check_keys():
     if problems and needed:
         return S.set_check('keys', 'fail', 'Please check your keys: ' + '; '.join(problems) + '.')
     if not needed:
+        claude_ok = 'anthropic' in KEY_OK or CLAUDE_LOGIN[0]
         return S.set_check('keys', 'ok', 'Not needed by these policies (no cloud LLM). Claude writes the review '
-                                         'feedback' + ('.' if not problems else ' once a key or login works.'))
+                                         'feedback' + ('.' if claude_ok else ' once a key or login works.'))
     S.set_check('keys', 'ok', 'All keys work' + (' (Claude via the Claude Code login)' if CLAUDE_LOGIN[0] else ''))
 
 
@@ -539,6 +603,8 @@ def save_keys(new):
     for provider, key in KEYS.items():
         lines.append(f'export {PROVIDERS[provider][1]}={shlex.quote(key)}')
         os.environ[PROVIDERS[provider][1]] = key
+    if isinstance(new.get('dream'), str) and new['dream'].strip():
+        save_dream_credentials(KEYS['dream'])  # where the running Policy Server's Dream SDK reads it
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, 'w') as f:
@@ -824,7 +890,7 @@ def record_thread(form):
                      scene=form.get('scene', '').strip() or CONFIG.scene,
                      evaluator=form.get('evaluator', '').strip() or CONFIG.evaluator,
                      max_trial_steps=int(form.get('max_steps') or CONFIG.max_trial_steps),
-                     llm_api_keys={p: KEYS[p] for p in KEY_OK if p in KEYS} if serves_llm else {},
+                     llm_api_keys={p: KEYS[p] for p in KEY_OK if p in KEYS and p in LLM_PROVIDERS} if serves_llm else {},
                      llm_account_logins={'anthropic': 'claude-code'} if CLAUDE_LOGIN[0] and serves_llm else {})
     resume = form.get('resume') or None
     offline.ACTIVE = offline.is_offline(resume) if resume else OFFLINE[0]
@@ -1278,7 +1344,12 @@ def main():
     CONFIG = RobotClientConfig.from_yaml(ARGS.config)
     CLAUDE_ENV = source_env(ARGS.claude_env)
     env = source_env(ARGS.llm_keys)
-    KEYS.update({p: env[var] for p, (_, var) in PROVIDERS.items() if env.get(var)})
+    for p, (_, var) in PROVIDERS.items():
+        value = next((env[v] for v in (var, *KEY_ALIASES.get(var, ())) if env.get(v)), '')
+        if not value and p == 'dream':  # saved earlier straight into the Dream SDK's file
+            value = source_env(DREAM_CREDENTIALS).get('DREAM_API_KEY', '')
+        if value:
+            KEYS[p] = value
     os.environ.update({PROVIDERS[p][1]: k for p, k in KEYS.items()})
     rv.CONFIG = Path(ARGS.config).resolve()
     rv.ROOT = (CLIENT / CONFIG.evaluation_dir).resolve()
