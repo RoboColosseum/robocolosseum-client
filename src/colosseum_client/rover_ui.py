@@ -35,8 +35,9 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import httpx
 
-from . import evaluation
-from .navigation import FRONT_CAMERA, ROVER_TYPE
+from . import evaluation, individual_drives
+from .drive_recorder import DriveRecorder, available as recorder_available
+from .navigation import FRONT_CAMERA, REAR_CAMERA, ROVER_TYPE
 from .rover_harness import MODELS, HarnessRun, find, make_harness
 from .rover_harness.base import MAX_RUN_S, MAX_STAGES, MAX_STEPS, instruction_list
 from .rover_harness.base import PAGE_SILENT_S
@@ -163,6 +164,11 @@ def bot_slug(text):
 
 def client_token_set(token):
     return bool(token) and not token.startswith('REPLACE')
+
+
+def placeholder_free(value):
+    """A config value that was filled in (not empty, not an example's YOUR_… / REPLACE_… placeholder)."""
+    return bool(value) and not str(value).startswith(('YOUR_', 'REPLACE'))
 
 
 def new_comparison():
@@ -317,6 +323,12 @@ class Operator:
         self.model_checks = {}    # model id -> {'ok', 'error', 'at'}
         self.checker = None
         self.page_seen = time.monotonic()  # the page polls /api/state; a run stops when it goes silent
+        # Each AI drive records the front and rear cameras from the frames the link decodes (no wait for the
+        # FrodoBots recording), then the operator scores it and sends it to the Router as an individual drive.
+        self.record_drives = bool(config.recording) and recorder_available()
+        self.drive_record = None  # the last AI drive's saved record (Path)
+        self.drive_send = {'state': 'idle', 'detail': '', 'error': '', 'drive_id': ''}
+        self.sender = None
 
     def event(self, text):
         stamp = time.strftime('%H:%M:%S')
@@ -459,7 +471,10 @@ class Operator:
 
         def worker():
             try:
-                link = make_link(settings, cameras=list(self.config.cameras),
+                cameras = list(self.config.cameras)
+                if self.record_drives:  # the rear camera is recorded too, though no model or trial reads it
+                    cameras += [name for name in (FRONT_CAMERA, REAR_CAMERA) if name not in cameras]
+                link = make_link(settings, cameras=cameras,
                                  size=(self.config.image_width, self.config.image_height))
                 link.start()  # token-only preview: live camera and telemetry, no ride yet
                 use_shared_link(link, claim=self._claimed, release=self._released)
@@ -694,6 +709,10 @@ class Operator:
         self.ride_cancel.clear()
         self.ride_cancel_reason = ''
         self.harness_run = None
+        if self.sender is not None and self.sender.is_alive():
+            raise RuntimeError('The last drive is still being sent to the Router; wait a moment')
+        self.drive_record = None
+        self.drive_send = {'state': 'idle', 'detail': '', 'error': '', 'drive_id': ''}
         prompt = instructions[0] if len(instructions) == 1 else '\n'.join(
             f'{i}. {text}' for i, text in enumerate(instructions, 1))
         with self.lock:
@@ -725,6 +744,8 @@ class Operator:
         A backend that still needs a mission answers "Mission not found": the ride is then opened on a mission,
         still carrying the fields. The FrodoBots recording covers exactly start_ride to end_ride."""
         error = ''
+        recorder = None
+        recording = {}
         run_id = time.strftime('rc-%Y%m%d-%H%M%S-') + secrets.token_hex(2)
         prompt = instructions[0] if len(instructions) == 1 else '\n'.join(
             f'{i}. {text}' for i, text in enumerate(instructions, 1))
@@ -755,6 +776,7 @@ class Operator:
             self._ride_set('starting', 'Ride open', mission=mission, ride_id=ride_id)
             self.event(f'Ride {ride_id or "?"} started' + (f' on {mission}' if mission else ' (prompt ride)') +
                        f' · run {run_id}')
+            recorder = self._start_recorder(link, run_id)
             run = HarnessRun(harness, OperatorRover(self), instructions, alive=self.page_watching,
                              max_steps=max_steps, max_run_s=max_minutes * 60)
             self.harness_run = run
@@ -767,6 +789,7 @@ class Operator:
             error = f'{type(exc).__name__}: {exc}'[:300]
             self.event(f'AI drive failed: {error}')
         finally:
+            recording = self._stop_recorder(recorder)  # before end_ride: the preview reconnects after it
             if getattr(link, 'riding', False) or getattr(link, 'mission_slug', None):
                 self._ride_set('ending', 'Stopping the rover and ending the ride (end_ride)', error=error)
                 self.release_manual()
@@ -785,13 +808,44 @@ class Operator:
             run = self.harness_run
             detail = run.note if run is not None and run.outcome else ''
             self._ride_set('error' if error else 'ended', detail, error=error, ended=time.time())
-            self._save_drive(spec, run)
+            self._save_drive(spec, run, recording)
 
-    def _save_drive(self, spec, run):
-        """A local record per AI drive, keyed by run_id: the ride, the model, the prompt and every step."""
+    def _start_recorder(self, link, run_id):
+        """Record the front and rear cameras from now until the ride ends (None when recording is off)."""
+        if not self.record_drives:
+            return None
+        folder = Path(self.config.evaluation_dir) / 'ai-drives' / run_id
+        try:
+            recorder = DriveRecorder(link.latest_frames, folder, {'front': FRONT_CAMERA, 'rear': REAR_CAMERA}).start()
+        except Exception as exc:
+            self.event(f'Camera recording not started: {type(exc).__name__}: {exc}'[:200])
+            return None
+        self.event('Recording the front and rear cameras')
+        return recorder
+
+    def _stop_recorder(self, recorder):
+        if recorder is None:
+            return {}
+        try:
+            videos = recorder.stop()
+        except Exception as exc:
+            self.event(f'Camera recording failed: {type(exc).__name__}: {exc}'[:200])
+            return {'videos': {}, 'errors': [str(exc)[:300]]}
+        for name, info in videos.items():
+            self.event(f"Recorded the {name} camera: {info['frames']} frames ({info['unique_frames']} new) "
+                       f"at {info['width']}x{info['height']}")
+        for text in recorder.errors:
+            self.event(f'Recording: {text}'[:200])
+        return {'videos': videos, 'started_at': recorder.started_at, 'ended_at': recorder.ended_at,
+                'errors': list(recorder.errors)}
+
+    def _save_drive(self, spec, run, recording=None):
+        """A local record per AI drive, keyed by run_id: the ride, the model, the prompt, every step and the
+        camera recordings. The operator's score and the Router's answer are added to it later."""
+        recording = recording or {}
         with self.lock:
             ride = dict(self.ride)
-        record = {'run_id': ride.get('run_id'), 'ride_id': ride.get('ride_id'), 'bot': self.bot,
+        record = {'run_id': ride.get('run_id'), 'ride_id': ride.get('ride_id'), 'bot': self.bot, 'label': spec.label,
                   'mission': ride.get('mission'), 'model_id': spec.id, 'model': spec.model, 'provider': spec.provider,
                   'prompt': ride.get('instruction'), 'instructions': ride.get('instructions'),
                   'started': ride.get('started'), 'ended': ride.get('ended'),
@@ -801,6 +855,8 @@ class Operator:
             record.update({key: snapshot[key] for key in ('outcome', 'success', 'stages', 'note', 'step', 'max_steps',
                                                           'max_run_s', 'elapsed_s', 'usage')})
             record['log'] = list(run.log)
+        record['videos'] = recording.get('videos', {})
+        record['recording'] = {key: recording.get(key) for key in ('started_at', 'ended_at', 'errors')}
         try:
             folder = Path(self.config.evaluation_dir) / 'ai-drives'
             folder.mkdir(parents=True, exist_ok=True)
@@ -809,6 +865,81 @@ class Operator:
             self._ride_set(ride['phase'], ride.get('detail', ''), record=str(path))
         except OSError as exc:
             self.event(f'AI drive record not saved: {type(exc).__name__}: {exc}'[:200])
+            return
+        self.drive_record = path
+        try:
+            individual_drives.payload(record, self.config, {'success': False, 'partial': 0})
+            self.drive_send = {'state': 'unscored', 'detail': '', 'error': '', 'drive_id': ''}
+        except individual_drives.NotSendable as exc:
+            self.drive_send = {'state': 'unsendable', 'detail': str(exc), 'error': '', 'drive_id': ''}
+
+    # --- the operator's score, sent to the Router as an individual drive ------------------------------------
+    def drive_result(self):
+        """The last AI drive as the page's score form needs it."""
+        path = self.drive_record
+        if path is None:
+            return None
+        try:
+            record = individual_drives.load(path)
+        except (OSError, ValueError):
+            return None
+        return {'run_id': record.get('run_id'), 'ride_id': record.get('ride_id'), 'label': record.get('label'),
+                'videos': {name: {k: info.get(k) for k in ('frames', 'unique_frames', 'width', 'height')}
+                           for name, info in individual_drives.videos(record).items()},
+                'score': record.get('operator'), 'send': dict(self.drive_send),
+                'router_ready': bool(self.config.url) and client_token_set(self.config.token)}
+
+    def score_drive(self, run_id, success, partial, comment=''):
+        """Save the operator's score for the last drive and send it to the Router in the background."""
+        path = self.drive_record
+        if path is None or path.stem != str(run_id):
+            raise ValueError('That drive is no longer the last one on this page')
+        if not isinstance(success, bool):
+            raise ValueError('Say whether the drive succeeded')
+        try:
+            partial = float(partial)
+        except (TypeError, ValueError):
+            partial = math.nan
+        if not math.isfinite(partial) or not 0 <= partial <= 100:
+            raise ValueError('Partial progress must be between 0 and 100')
+        comment = str(comment or '').strip()
+        if len(comment) > 4000:
+            raise ValueError('The comment can have at most 4000 characters')
+        score = {'success': success, 'partial': 100.0 if success else partial, 'comment': comment}
+        return self._send(path, score)
+
+    def resend_drive(self, run_id):
+        path = self.drive_record
+        if path is None or path.stem != str(run_id):
+            raise ValueError('That drive is no longer the last one on this page')
+        return self._send(path, None)
+
+    def _send(self, path, score):
+        if self.drive_send['state'] in ('sending', 'sent', 'unsendable'):
+            raise RuntimeError({'sending': 'This drive is being sent', 'sent': 'This drive was already sent',
+                                'unsendable': self.drive_send['detail']}[self.drive_send['state']])
+        if not client_token_set(self.config.token) or not self.config.url:
+            raise RuntimeError('No client token or Router URL: set COLOSSEUM_CLIENT_TOKEN and ROBOCOLOSSEUM_ROUTER_URL')
+        self.drive_send = {'state': 'sending', 'detail': 'Saving the score', 'error': '', 'drive_id': ''}
+
+        def progress(text):
+            self.drive_send = {**self.drive_send, 'detail': text}
+
+        def worker():
+            try:
+                drive = individual_drives.send(path, self.config, score, progress=progress)
+                self.drive_send = {'state': 'sent', 'error': '', 'drive_id': drive['id'],
+                                   'detail': 'Sent to the Router. It adds the ride\'s GPS track and drive commands; '
+                                             'the drive stays unpublished until an admin approves it.'}
+                self.event(f"AI drive {path.stem} sent to the Router as {drive['id']}")
+            except Exception as exc:
+                self.drive_send = {'state': 'failed', 'detail': '', 'drive_id': '',
+                                   'error': f'{type(exc).__name__}: {exc}'[:300]}
+                self.event(f'Sending the AI drive failed: {self.drive_send["error"]}')
+
+        self.sender = threading.Thread(target=worker, name='colosseum-drive-sender', daemon=True)
+        self.sender.start()
+        return dict(self.drive_send)
 
     def stop_harness(self, reason='Stopped by the operator'):
         if not self.harness_running():
@@ -853,7 +984,9 @@ class Operator:
         with self.lock:
             ride = dict(self.ride) if self.ride else None
         return {'drivers': [{**spec.info(), 'check': self.model_check(spec)} for spec in MODELS],
-                'active': self.harness_running(), 'ride': ride, 'run': run.snapshot() if run is not None else None}
+                'active': self.harness_running(), 'ride': ride, 'run': run.snapshot() if run is not None else None,
+                'result': None if self.harness_running() else self.drive_result(),
+                'recording': self.record_drives}
 
     def harness_picture(self):
         run = self.harness_run
@@ -1245,6 +1378,11 @@ textarea{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radiu
 .driver.on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);background:var(--accent-tint)}
 .driver b{font:700 15px/1.2 var(--mono);text-transform:uppercase;color:var(--ink-hi)}.driver small{color:var(--muted)}
 .aiNow{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:16px;align-items:start}
+.aiScore{margin-top:16px;padding:14px 16px;border:1px solid var(--line);border-radius:8px;display:grid;gap:10px}.aiScore h3{margin:0}
+.scoreRow{display:grid;grid-template-columns:140px minmax(0,1fr);gap:10px;align-items:start}.scoreLabel{font-weight:600;padding-top:6px}
+.pick{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.pick button[aria-checked=true]{background:var(--accent);border-color:var(--accent);color:#fff}
+.pick input{width:84px}.scoreActions{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+@media(max-width:700px){.scoreRow{grid-template-columns:minmax(0,1fr)}.scoreLabel{padding-top:0}}
 .aiNow figure{margin:0;display:grid;gap:4px}.aiNow figure small{color:var(--muted)}
 .aiNow img{display:block;width:100%;aspect-ratio:16/9;object-fit:contain;background:#1a211d;border-radius:8px}
 .aiFacts{display:grid;gap:10px;align-content:start}.aiHead{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
@@ -1358,6 +1496,15 @@ AI_RUN = r"""<section class="card ai" id="aiCard" hidden><div class="head"><h2>M
 <div class="aiFacts"><div class="aiHead"><b id="aiLabel"></b><span class="chip" id="aiState"></span></div>
 <div class="lead" id="aiDetail"></div><div class="figures" id="aiFigures"></div>
 <ol class="stages" id="aiStages"></ol><div><button id="aiStop" class="danger">Stop and end ride</button></div></div></div>
+<div class="aiScore" id="aiScore" hidden><h3>Score this drive</h3>
+<p class="muted" id="aiScoreNote">Watch the drive, then say how it went. The Router keeps the drive unpublished until an admin approves it.</p>
+<div class="scoreRow"><span class="scoreLabel">Result</span><div class="pick" id="aiSuccess" role="radiogroup" aria-label="Result">
+<button type="button" role="radio" data-success="true">Success: every instruction done</button><button type="button" role="radio" data-success="false">Failure</button></div></div>
+<div class="scoreRow" id="aiPartialRow"><span class="scoreLabel">Partial progress</span><div class="pick" id="aiPartial" role="radiogroup" aria-label="Partial progress">
+<button type="button" role="radio" data-partial="0">0</button><button type="button" role="radio" data-partial="25">25</button><button type="button" role="radio" data-partial="50">50</button><button type="button" role="radio" data-partial="75">75</button>
+<input id="aiPartialValue" type="number" min="0" max="100" step="5" inputmode="numeric" aria-label="Partial progress, 0 to 100"></div></div>
+<label class="scoreRow"><span class="scoreLabel">Comment</span><textarea id="aiComment" maxlength="4000" placeholder="What happened? Where did it go wrong?"></textarea></label>
+<div class="scoreActions"><button id="aiSend" class="primary" type="button">Send to the Router</button><span id="aiSendState" role="status" aria-live="polite"></span></div></div>
 <h3>Steps</h3><ol class="aiLog" id="aiLog"></ol></section>"""
 
 ROUTER_EVAL = r"""<section class="card" style="grid-column:1/-1"><details class="router-eval"><summary><h2>Router evaluation (A/B)</h2>
@@ -1538,6 +1685,12 @@ class Handler(BaseHTTPRequestHandler):
                     payload.get('max_steps'), payload.get('max_minutes'))})
             elif self.path == '/api/harness/stop':
                 self._json({'ok': self.operator.stop_harness('Stopped by the operator')})
+            elif self.path == '/api/harness/score':
+                self._json({'ok': True, 'send': self.operator.score_drive(
+                    str(payload.get('run_id', '')), payload.get('success'), payload.get('partial'),
+                    str(payload.get('comment', '')))})
+            elif self.path == '/api/harness/resend':
+                self._json({'ok': True, 'send': self.operator.resend_drive(str(payload.get('run_id', '')))})
             elif self.path == '/api/endpoints':
                 policy = payload.get('policy')
                 self._json(self.operator.set_endpoints(str(payload.get('router', '')),
@@ -1597,6 +1750,9 @@ def main():
     config = RobotClientConfig.from_yaml(args.config)
     if not client_token_set(config.token) and os.environ.get('COLOSSEUM_CLIENT_TOKEN'):
         config = replace(config, token=os.environ['COLOSSEUM_CLIENT_TOKEN'].strip())
+    # The Router checks the institution header against the client token's binding.
+    if not placeholder_free(config.institution) and os.environ.get('COLOSSEUM_INSTITUTION', '').strip():
+        config = replace(config, institution=os.environ['COLOSSEUM_INSTITUTION'].strip())
     if config.robot_type != ROVER_TYPE:
         print(f'Note: {config.robot_type} prompts are shown on the page too, but the live view is for the Earth Rover.', flush=True)
     server, _ = serve(config, port=args.port, verify_keys=True)  # the real page checks each model's key and ID

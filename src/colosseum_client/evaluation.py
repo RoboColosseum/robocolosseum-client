@@ -80,9 +80,12 @@ class EvalAPI:
         return response.json()
 
     def upload(self, run_id, camera, path):
+        self.upload_to(f'/runs/{run_id}/videos/{camera}', path)
+
+    def upload_to(self, route, path):
+        """Upload one MP4 to a Router video route: upload-url, then a signed S3 PUT and complete, or a local PUT."""
         with path.open('rb') as source:
             checksum = base64.b64encode(sha256_stream(source)).decode()
-        route = f'/runs/{run_id}/videos/{camera}'
         target = self.request('POST', route + '/upload-url',
                               {'size': path.stat().st_size, 'checksum_sha256': checksum})
         if target.get('complete'):

@@ -30,6 +30,7 @@ Rover comparisons are **not blind**: the operator picks what to evaluate. Each s
   ANTHROPIC_API_KEY=...
   FRODOBOTS_SDK_TOKEN=...
   COLOSSEUM_CLIENT_TOKEN=...   # optional: used when robot.yaml has no real token
+  COLOSSEUM_INSTITUTION=...    # optional: the token's institution, used when robot.yaml has a placeholder
   ROBOCOLOSSEUM_ROUTER_URL=... # the Router address, used when robot.yaml has no router_url
   FRODOBOTS_API_URL=...        # the FrodoBots API base URL, used when adapter_config has no frodobots_api_url
   ```
@@ -91,9 +92,22 @@ A FrodoBots API that still needs a mission answers 404 "Mission not found". The 
 Each drive leaves a record in `<evaluation_dir>/ai-drives/<run_id>.json`:
 - the FrodoBots ride id;
 - the model, the prompt and the mission (if any);
-- the outcome and every step.
+- the outcome and every step;
+- the camera recordings, in `<evaluation_dir>/ai-drives/<run_id>/front.mp4` and `rear.mp4`.
 
-Nothing goes to the Router: this is a test drive, not an evaluation. The Router's A/B evaluation is folded under **Router evaluation (A/B)** at the bottom of the page.
+### Recording, scoring and sending a drive
+
+While the ride is open, the page records the front and rear cameras itself, from the frames the link already decodes, so nothing waits for the FrodoBots recording. Each camera is written at a fixed 10 fps (H.264 MP4, native resolution): frame `i` shows the rover at the recording's `first_frame_at + i / 10`. When a stream stalls, its last frame repeats; the record counts how many frames were new. Recording needs ffmpeg and `recording: true` in the robot config; with it on, the page also captures the rear camera, though no model reads it.
+
+When the drive ends, **Score this drive** appears under the model run. One model per drive:
+1. **Result:** Success (every instruction done) or Failure.
+2. **Partial progress** (failures only): 0–100.
+3. **Comment:** what happened.
+4. **Send to the Router.**
+
+The page then registers the drive on the Router as an individual drive (`POST /api/eval/individual`, client token), uploads both recordings, and submits it. The Router adds the FrodoBots ride's GPS track and drive commands, and keeps the drive unpublished until a Router admin approves it. A failed send keeps the score; **Send again** repeats it, and every step is idempotent. The score and the Router's drive id are written into the drive's record. A drive that opened no ride, or has no recording, cannot be sent.
+
+The Router's A/B evaluation is separate. It is folded under **Router evaluation (A/B)** at the bottom of the page.
 
 The model picker shows one driver per model in `MODELS` (`src/colosseum_client/rover_harness/models.py`), so it grows as models are added. Each model is a `ModelSpec` with its own model ID, API key variable, effort and prompt notes. The `provider` field picks the adapter that talks to that provider's API. For now the list is hard-coded:
 

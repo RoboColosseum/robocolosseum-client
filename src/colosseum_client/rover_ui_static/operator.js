@@ -946,6 +946,57 @@
       if (run && run.picture_seq && run.picture_seq !== pictureSeq) { pictureSeq = run.picture_seq; $('aiPicture').src = '/harness/picture.jpg?seq=' + pictureSeq; }
       $('aiPicture').hidden = !run || !run.picture_seq;
       renderLog(run ? run.log || [] : []);
+      renderScore(h);
+    }
+    // The operator's score for the drive that just ended, sent to the Router as an individual drive.
+    let draft = { run: '', success: null, partial: null };
+    $('aiSuccess').querySelectorAll('[data-success]').forEach(b => b.onclick = () => {
+      draft.success = b.dataset.success === 'true';
+      if (draft.success) draft.partial = 100; else if (draft.partial === 100) draft.partial = null;
+      render(state);
+    });
+    $('aiPartial').querySelectorAll('[data-partial]').forEach(b => b.onclick = () => { draft.partial = Number(b.dataset.partial); render(state); });
+    $('aiPartialValue').addEventListener('input', e => {
+      const v = Number(e.target.value);
+      draft.partial = e.target.value === '' || !(v >= 0 && v <= 100) ? null : v;
+      render(state);
+    });
+    $('aiSend').onclick = async () => {
+      const r = ((state || {}).harness || {}).result;
+      if (!r) return;
+      $('aiSend').disabled = true;
+      const data = await api('/api/harness/score', { run_id: r.run_id, success: draft.success,
+        partial: draft.success ? 100 : draft.partial, comment: $('aiComment').value });
+      if (data.error) $('aiSendState').innerHTML = `<span class="err">${escHtml(data.error)}</span>`;
+    };
+    function renderScore(h) {
+      const r = h.result, box = $('aiScore');
+      if (!r || !r.run_id || !r.send || r.send.state === 'idle') { box.hidden = true; return; }
+      box.hidden = false;
+      if (draft.run !== r.run_id) {
+        draft = { run: r.run_id, success: r.score ? r.score.success : null, partial: r.score ? r.score.partial : null };
+        $('aiComment').value = r.score ? r.score.comment || '' : '';
+      }
+      const send = r.send, locked = ['sending', 'sent', 'unsendable'].includes(send.state);
+      $('aiSuccess').querySelectorAll('[data-success]').forEach(b => {
+        b.setAttribute('aria-checked', String(draft.success !== null && String(draft.success) === b.dataset.success)); b.disabled = locked;
+      });
+      $('aiPartialRow').hidden = draft.success === true;
+      $('aiPartial').querySelectorAll('[data-partial]').forEach(b => {
+        b.setAttribute('aria-checked', String(Number(b.dataset.partial) === draft.partial)); b.disabled = locked;
+      });
+      if (document.activeElement !== $('aiPartialValue')) $('aiPartialValue').value = draft.partial === null ? '' : draft.partial;
+      $('aiPartialValue').disabled = $('aiComment').disabled = locked;
+      const cams = Object.entries(r.videos || {}).map(([name, v]) => `${name} ${v.width}×${v.height} (${v.frames} frames)`).join(' · ');
+      $('aiScoreNote').innerHTML = send.state === 'unsendable' ? `<span class="err">${escHtml(send.detail)}</span>`
+        : `Recorded: ${escHtml(cams || 'no camera')}. Watch the drive, then say how it went. The Router keeps it unpublished until an admin approves it.`;
+      $('aiSend').hidden = ['sent', 'unsendable'].includes(send.state);
+      $('aiSend').disabled = locked || !r.router_ready || draft.success === null || (draft.success === false && draft.partial === null);
+      $('aiSend').textContent = send.state === 'failed' ? 'Send again' : 'Send to the Router';
+      $('aiSendState').innerHTML = !r.router_ready ? '<span class="err">This page has no client token or Router URL, so it cannot send.</span>'
+        : send.state === 'sending' ? `${escHtml(send.detail || 'Sending')}…`
+        : send.state === 'sent' ? `<span class="ok">${escHtml(send.detail)}</span> <span class="kbd">${escHtml(send.drive_id)}</span>`
+        : send.state === 'failed' ? `<span class="err">${escHtml(send.error)}</span>` : '';
     }
     return { render };
   })();
