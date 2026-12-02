@@ -185,6 +185,12 @@ class FrodobotsRoverLink:
             return self.browser.telemetry.latest()
         return self.telemetry.latest() if self.telemetry is not None else None
 
+    def latest_report(self):
+        """(the rover's whole last report, monotonic receive time): every field it sends, for recordings."""
+        if self.browser is not None and self.started:
+            return self.browser.telemetry.latest_report()
+        return None
+
     def send(self, linear, angular):
         if self.browser is not None:
             self.browser.send(linear, angular)

@@ -381,7 +381,7 @@
     'Turn around and drive to the nearest bench, then stop.', 'Follow the path to the next corner without touching the planters or kerbs, and stop.',
     'Go around the parked car and stop behind it.'];
   // The Open page's instruction list: one box per instruction, done in order (box 1 is #instruction).
-  const MAX_INSTRUCTIONS = 10;
+  const MAX_INSTRUCTIONS = $('modelsA') ? 1 : 10;  // the Open comparison gives both policies one instruction
   let lastInstructionBox = null;
   const instructionBoxes = () => $('instructionList') ? [...$('instructionList').querySelectorAll('textarea')] : ($('instruction') ? [$('instruction')] : []);
   const allInstructions = () => instructionBoxes().map(t => t.value.trim()).filter(Boolean);
@@ -417,13 +417,13 @@
   if ($('instruction')) {
     renderInstructionSuggestions();
     const list = $('instructionList') || $('instruction');
-    list.addEventListener('keydown', e => { if (e.target.tagName === 'TEXTAREA' && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) ($('rideStart') || $('start')).onclick(); });
+    list.addEventListener('keydown', e => { if (e.target.tagName === 'TEXTAREA' && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) ($('abStartA') || $('start')).onclick(); });
     if ($('instructionList')) {
       list.addEventListener('focusin', e => { if (e.target.tagName === 'TEXTAREA') lastInstructionBox = e.target; });
       list.addEventListener('input', () => keep.set('rc-rover-instruction-list', instructionBoxes().map(t => t.value)));
       const saved = keep.get('rc-rover-instruction-list', []);
       if (saved.length) { $('instruction').value = saved[0] || ''; saved.slice(1).forEach(text => addInstructionBox(text)); }
-      $('addInstruction').onclick = () => { const box = addInstructionBox(''); if (box) box.focus(); };
+      if ($('addInstruction')) $('addInstruction').onclick = () => { const box = addInstructionBox(''); if (box) box.focus(); };
       renumberInstructions();
     }
   }
@@ -795,28 +795,22 @@
     return { render, handles };
   })();
 
-  /* ---------- Open page: 1 instruction · 2 model · 3 rover · 4 Start (start_ride, the model drives, end_ride) ---------- */
+  /* ---------- Open page: 1 rover · 2 Policy A and B · 3 instruction · 4 run A, reset, run B · 5 compare ---------- */
   const AiDrivers = (function () {
-    if (!$('models')) return { render() {} };
+    if (!$('modelsA')) return { render() {} };
     const STATUS = { starting: 'Starting', looking: 'Getting a picture', thinking: 'Thinking', driving: 'Driving', settling: 'Stopped', waiting: 'Still', ended: 'Ended' };
     const OUTCOME = { done: ['Done', 'good'], give_up: ['Gave up', 'badc'], stopped: ['Stopped', ''], limit: ['Limit reached', 'badc'], error: ['Error', 'badc'] };
     const RIDE = { starting: 'Opening the ride', driving: 'Riding', ending: 'Ending the ride', reconnecting: 'Ride ended', ended: 'Ride ended', error: 'Failed' };
     const TAGS = { reject: 'Rejected', info: 'Info', error: 'Error', end: 'End' };
-    const PROVIDER_NAMES = { anthropic: 'Anthropic', openai: 'OpenAI', google: 'Google' };  // others show their provider key
-    const STEPS = ['step1', 'step2', 'step3', 'step4'];
-    let built = '', pictureSeq = 0, logKey = '', notice = '', selected = keep.get('rc-rover-model', '');
-    function build(drivers) {
-      const key = JSON.stringify(drivers.map(d => [d.id, d.label, d.model, d.provider, d.env_key]));
-      if (key === built) return;
-      built = key;
-      if (!drivers.some(d => d.id === selected)) selected = ((drivers.find(d => d.key_set) || drivers[0]) || {}).id || '';
-      $('models').innerHTML = drivers.map(d => `<button type="button" class="model-opt" role="radio" data-model="${escHtml(d.id)}">
-        <b>${escHtml(d.label)}</b><small>${escHtml(PROVIDER_NAMES[d.provider] || d.provider)} · <span class="kbd">${escHtml(d.model)}</span></small>
-        <small class="keyline" data-key="${escHtml(d.id)}"></small></button>`).join('');
-      $('models').querySelectorAll('[data-model]').forEach(b => {
-        b.onclick = () => { if (aiDriving(state)) return; selected = b.dataset.model; keep.set('rc-rover-model', selected); notice = ''; render(state); };
-      });
-    }
+    const PROVIDER_NAMES = { anthropic: 'Anthropic', openai: 'OpenAI', google: 'Google' };
+    const STEPS = ['step1', 'step2', 'step3', 'step4', 'step5'];
+    const SIDES = ['A', 'B'];
+    let built = '', pictureSeq = 0, logKey = '', notice = '', scoredFor = '', preference = null;
+    const picked = { A: keep.get('rc-ab-a', ''), B: keep.get('rc-ab-b', '') };
+    let scores = { A: { success: null, partial: null }, B: { success: null, partial: null } };
+    const comparison = s => (s && s.ab) || null;
+    const fixed = s => !!(comparison(s) && comparison(s).phase !== 'submitted');  // the pair and instruction are set
+    const driver = (s, id) => (((s.harness || {}).drivers) || []).find(d => d.id === id);
     function keyState(d) {  // ok | bad | checking | missing
       if (!d || !d.key_set) return 'missing';
       return !d.check ? 'checking' : d.check.ok ? 'ok' : 'bad';
@@ -828,34 +822,76 @@
       if (k === 'checking') return [`${d.env_key} set · checking…`, ''];
       return [`${d.env_key} works · model found`, 'ok'];
     }
-    function chosen(s) { return (((s.harness || {}).drivers) || []).find(d => d.id === selected); }
-    $('rideStart').onclick = async () => {
-      const s = state, d = chosen(s), texts = allInstructions();
+    function build(drivers) {
+      const key = JSON.stringify(drivers.map(d => [d.id, d.label, d.model, d.provider, d.env_key]));
+      if (key === built) return;
+      built = key;
+      for (const side of SIDES) {
+        $('models' + side).innerHTML = drivers.map(d => `<button type="button" class="model-opt" role="radio" data-model="${escHtml(d.id)}">
+          <b>${escHtml(d.label)}</b><small>${escHtml(PROVIDER_NAMES[d.provider] || d.provider)} · <span class="kbd">${escHtml(d.model)}</span></small>
+          <small class="keyline"></small></button>`).join('');
+        $('models' + side).querySelectorAll('[data-model]').forEach(b => {
+          b.onclick = () => { if (fixed(state)) return; picked[side] = b.dataset.model; keep.set('rc-ab-' + side.toLowerCase(), picked[side]); notice = ''; render(state); };
+        });
+      }
+    }
+    async function post(path, body) {
+      const data = await api(path, body || {});
+      if (data.error) { notice = data.error; render(state); }
+      return data;
+    }
+    $('abStartA').onclick = async () => {
+      const s = state, a = driver(s, picked.A), b = driver(s, picked.B), text = allInstructions()[0] || '';
       const steps = Number($('maxSteps').value), minutes = Number($('maxMinutes').value);
-      const why = !texts.length ? ['Write the instruction first (step 1).', $('instruction')] : !d ? ['Pick a model (step 2).']
+      const bad = [a, b].find(d => d && (keyState(d) === 'missing' || keyState(d) === 'bad'));
+      const why = !(s.link_phase === 'connected' && s.manual) ? ['Connect the rover first (step 1).', $('bot')]
+        : !a || !b ? ['Choose Policy A and Policy B (step 2).'] : a.id === b.id ? ['Policy A and Policy B must be different models (step 2).']
+        : bad ? [`${bad.label}: ${keyLine(bad)[0]}`] : !text ? ['Write the instruction (step 3).', $('instruction')]
         : !(steps >= 5 && steps <= 200) ? ['Max steps must be between 5 and 200 (step 4).', $('maxSteps')]
         : !(minutes >= 1 && minutes <= 60) ? ['Max minutes must be between 1 and 60 (step 4).', $('maxMinutes')]
-        : !d.key_set ? [`${d.env_key} is empty in the client .env (step 2).`] : keyState(d) === 'bad' ? [`${d.label}: ${d.check.error}`]
-        : !s.manual ? ['Connect the rover first (step 3).', $('bot')] : null;
+        : !s.router_ready ? ['This page has no client token or Router URL, so it cannot run a comparison.'] : null;
       if (why) { notice = why[0]; render(s); if (why[1]) why[1].focus(); return; }
-      keep.set('rc-rover-instructions', texts.concat(keep.get('rc-rover-instructions', []).filter(t => !texts.includes(t))).slice(0, 6));
+      keep.set('rc-rover-instructions', [text].concat(keep.get('rc-rover-instructions', []).filter(t => t !== text)).slice(0, 6));
       keep.set('rc-rover-limits', { steps, minutes });
       renderInstructionSuggestions();
-      notice = '';
-      $('rideStart').disabled = true;
-      const data = await api('/api/harness/start', { model: d.id, instructions: texts, max_steps: steps, max_minutes: minutes });
-      if (data.error) { notice = data.error; render(state); }
+      notice = ''; $('abStartA').disabled = true;
+      await post('/api/ab/start', { model_a: a.id, model_b: b.id, instruction: text, scene: $('abScene').value.trim(), max_steps: steps, max_minutes: minutes });
     };
-    $('rideStop').onclick = $('aiStop').onclick = () => api('/api/harness/stop', {});
-    ($('instructionList') || $('instruction')).addEventListener('input', () => { notice = ''; render(state); });
+    $('abStartB').onclick = async () => { $('abStartB').disabled = true; notice = ''; await post('/api/ab/run_b'); };
+    $('abStop').onclick = $('aiStop').onclick = () => api('/api/harness/stop', {});
+    $('abDiscard').onclick = async () => {
+      if (!confirm('Discard this comparison? Nothing is sent to the leaderboard.')) return;
+      notice = ''; await post('/api/ab/discard');
+    };
+    $('abRetry').onclick = () => post('/api/ab/retry');
+    document.querySelectorAll('[data-score-side]').forEach(b => b.onclick = () => {
+      const sc = scores[b.dataset.scoreSide];
+      sc.success = b.dataset.success === 'true';
+      if (sc.success) sc.partial = 100; else if (sc.partial === 100) sc.partial = null;
+      render(state);
+    });
+    document.querySelectorAll('[data-partial-side]').forEach(b => b.onclick = () => { scores[b.dataset.partialSide].partial = Number(b.dataset.partial); render(state); });
+    SIDES.forEach(side => $('abPartial' + side).addEventListener('input', e => {
+      const v = Number(e.target.value);
+      scores[side].partial = e.target.value === '' || !(v >= 0 && v <= 100) ? null : v;
+      render(state);
+    }));
+    document.querySelectorAll('[data-pref]').forEach(b => b.onclick = () => { preference = b.dataset.pref; render(state); });
+    $('abSubmit').onclick = async () => {
+      $('abSubmit').disabled = true; notice = '';
+      const body = { preference, comment: $('abComment').value, scores: {} };
+      SIDES.forEach(side => { body.scores[side] = { success: scores[side].success, partial: scores[side].success ? 100 : scores[side].partial }; });
+      await post('/api/ab/submit', body);
+    };
     const limits = keep.get('rc-rover-limits', null);
     if (limits) { $('maxSteps').value = limits.steps; $('maxMinutes').value = limits.minutes; }
+    if ($('abScene')) $('abScene').value = keep.get('rc-ab-scene', '');
+    $('abScene').addEventListener('input', () => keep.set('rc-ab-scene', $('abScene').value));
     function renderStages(ride, run) {
       const stages = run ? run.stages : (ride.instructions || [ride.instruction]).map((text, i) => ({ instruction: text, status: i ? 'pending' : 'active' }));
       const marks = { done: '✓', active: '▶', pending: String.fromCharCode(183), failed: '✗' };
-      const html = (stages || []).map((st, i) => `<li class="${escHtml(st.status)}"><span class="mark">${marks[st.status] || ''}</span>` +
-        `<div>${stages.length > 1 ? `<b>${i + 1}.</b> ` : ''}${escHtml(st.instruction)}` +
-        (st.status === 'done' ? `<small>done at step ${st.step} · ${st.t} s · ${escHtml(st.note || '')}</small>` : '') +
+      const html = (stages || []).map(st => `<li class="${escHtml(st.status)}"><span class="mark">${marks[st.status] || ''}</span>` +
+        `<div>${escHtml(st.instruction)}` + (st.status === 'done' ? `<small>done at step ${st.step} · ${st.t} s · ${escHtml(st.note || '')}</small>` : '') +
         (st.status === 'failed' ? '<small>not completed</small>' : '') + '</div></li>').join('');
       if ($('aiStages').innerHTML !== html) $('aiStages').innerHTML = html;
     }
@@ -872,68 +908,125 @@
       logKey = key;
       $('aiLog').innerHTML = log.slice().reverse().map(e => {
         const tag = e.kind === 'decision' ? e.tool.replace('_', ' ') : (TAGS[e.kind] || e.kind);
-        const meta = [`step ${e.step}`, `${e.t} s`].concat(e.latency_s != null ? [`answered in ${e.latency_s} s`] : [])
-          .concat(e.served_by ? [`served by ${escHtml(e.served_by)}`] : []).join(' · ');
+        const meta = [`step ${e.step}`, `${e.t} s`].concat(e.latency_s != null ? [`answered in ${e.latency_s} s`] : []).join(' · ');
         const line = e.kind === 'decision' ? args(e) : '';
         return `<li class="${escHtml(e.kind)}"><div><div class="tag">${escHtml(tag)}</div><div class="meta">${meta}</div></div>` +
           `<div>${line ? `<div class="args">${escHtml(line)}</div>` : ''}<div>${escHtml(e.text)}</div></div></li>`;
       }).join('');
     }
-    function outcomeOf(run) {  // success means every instruction was completed
-      const stages = run.stages || [], done = stages.filter(st => st.status === 'done').length;
-      if (run.success) return [stages.length > 1 ? `Success · ${done}/${stages.length} instructions` : 'Success', 'good'];
+    function outcomeOf(run) {
+      if (run.success) return ['Done', 'good'];
       const [word, tone] = OUTCOME[run.outcome] || ['Ended', ''];
-      return [stages.length > 1 ? `${word} · ${done}/${stages.length} instructions` : word, tone === 'good' ? 'badc' : tone];
+      return [word, tone === 'good' ? 'badc' : tone];
     }
-    function rideLine(ride, run) {
-      const where = (ride.ride_id ? ` <b>${escHtml(ride.ride_id)}</b>` : '') + (ride.mission ? ` on <b>${escHtml(ride.mission)}</b>` : '');
-      if (ride.phase === 'starting') return `${escHtml(ride.detail || 'Opening the ride')}…`;
-      if (ride.phase === 'driving') return `Ride${where} · <b>${escHtml(ride.label)}</b> is driving${run ? ` · step ${run.step}/${run.max_steps}` : ''}. Stop (or Space) stops the rover and ends the ride.`;
-      if (ride.phase === 'ending') return `The model stopped. Stopping the rover and ending the ride${where} (end_ride)…`;
-      if (ride.phase === 'reconnecting') return `Ride${where} <b>ended</b> on FrodoBots, recording off. Reconnecting the camera preview…`;
-      if (ride.phase === 'error') return `<span class="err">Failed: ${escHtml(ride.error)}</span>`;
-      const [word] = run ? outcomeOf(run) : ['Ended'];
-      return `Ride${where} ended · <b>${escHtml(word)}</b>${ride.detail ? ': ' + escHtml(ride.detail) : ''}`;
+    function uploadsLine(c) {
+      const words = { videos: 'videos', dataset: 'LeRobot data', source: 'ride' };
+      return SIDES.filter(side => c.sides[side].phase === 'ended').map(side => {
+        const u = c.sides[side].uploads;
+        const parts = Object.keys(words).map(k => {
+          const v = String(u[k] || 'waiting');
+          return v === 'done' ? `${words[k]} ✓` : v.startsWith('error') ? `<span class="err">${words[k]} failed: ${escHtml(v.slice(7))}</span>` : `${words[k]} ${escHtml(v)}…`;
+        });
+        return `Policy ${side} to the Router: ${parts.join(' · ')}`;
+      }).join('<br>');
+    }
+    function statusLine(c, ride, run) {
+      if (!c) return 'Start Policy A creates the comparison on the Router and opens a ride for Policy A. Each policy drives on its own ride; in between you drive the rover back by hand, with no ride open.';
+      const side = c.phase === 'run_b' ? 'B' : 'A';
+      if (c.phase === 'run_a' || c.phase === 'run_b') {
+        const label = `<b>Policy ${side}</b> (${escHtml(c.sides[side].label)})`;
+        if (!ride || ride.phase === 'starting') return `${label}: ${escHtml((ride && ride.detail) || 'starting')}…`;
+        if (ride.phase === 'driving') return `${label} is driving${run ? ` · step ${run.step}/${run.max_steps}` : ''}. Stop (or Space) stops the rover and ends the ride.`;
+        return `${label}: ${escHtml(RIDE[ride.phase] || ride.phase)}…`;
+      }
+      if (c.phase === 'reset') return `<b>Policy A done.</b> No ride is open: drive the rover back to where it started with the d-pad, then start Policy B (${escHtml(c.sides.B.label)}).`;
+      if (c.phase === 'compare') return '<b>Both runs done.</b> Score them in step 5.';
+      if (c.phase === 'submitted') return '<span class="ok"><b>Submitted.</b> It counts on the Open leaderboard.</span> Start Policy A again for a new comparison.';
+      if (c.phase === 'error') return `<span class="err">${escHtml(c.error)}</span>`;
+      return '';
+    }
+    function renderCompare(c) {
+      const open = !!c && ['compare', 'submitted'].includes(c.phase);
+      $('step5body').hidden = !open;
+      if (!open) return;
+      if (scoredFor !== c.id) {
+        scoredFor = c.id; preference = null; $('abComment').value = '';
+        scores = { A: { success: null, partial: null }, B: { success: null, partial: null } };
+      }
+      const done = c.phase === 'submitted';
+      if (done && c.submitted) {
+        SIDES.forEach(side => { const o = c.submitted.outcomes[side]; scores[side] = { success: o.success, partial: Math.round(o.partial_success * 100) }; });
+        preference = c.submitted.preference;
+        if (!$('abComment').value) $('abComment').value = c.submitted.comment || '';
+      }
+      SIDES.forEach(side => {
+        const sc = scores[side], info = c.sides[side];
+        $('abLabel' + side).textContent = `Policy ${side} · ${info.label}` + (info.outcome ? ` (model: ${(OUTCOME[info.outcome] || [info.outcome])[0]})` : '');
+        document.querySelectorAll(`[data-score-side="${side}"]`).forEach(b => {
+          b.setAttribute('aria-checked', String(sc.success !== null && String(sc.success) === b.dataset.success)); b.disabled = done;
+        });
+        $('abPartialRow' + side).hidden = sc.success === true;
+        document.querySelectorAll(`[data-partial-side="${side}"]`).forEach(b => { b.setAttribute('aria-checked', String(Number(b.dataset.partial) === sc.partial)); b.disabled = done; });
+        if (document.activeElement !== $('abPartial' + side)) $('abPartial' + side).value = sc.partial === null ? '' : sc.partial;
+        $('abPartial' + side).disabled = done;
+      });
+      document.querySelectorAll('[data-pref]').forEach(b => { b.setAttribute('aria-checked', String(b.dataset.pref === preference)); b.disabled = done; });
+      $('abComment').disabled = done;
+      const scored = SIDES.every(side => scores[side].success === true || (scores[side].success === false && scores[side].partial !== null));
+      const videos = SIDES.every(side => c.sides[side].uploads.videos === 'done');
+      $('abSubmit').hidden = done;
+      $('abSubmit').disabled = done || !scored || !preference || !videos;
+      $('abSubmitStatus').innerHTML = done ? '<span class="ok">Submitted to the Router.</span>'
+        : !videos ? 'Waiting for both runs\' videos to reach the Router…' : !scored ? 'Score both runs.' : !preference ? 'Say which run was better.' : '';
     }
     function render(s) {
       if (!s || !s.harness) return;
-      const h = s.harness, run = h.run, ride = h.ride, drivers = h.drivers || [], active = !!h.active;
+      const h = s.harness, run = h.run, ride = h.ride, drivers = h.drivers || [], active = !!h.active, c = comparison(s);
       build(drivers);
-      const d = chosen(s);
-      $('models').querySelectorAll('[data-model]').forEach(b => {
-        const on = b.dataset.model === selected;
-        b.classList.toggle('sel', on); b.setAttribute('aria-checked', String(on)); b.disabled = active && !on;
+      if (c && c.phase !== 'submitted') { picked.A = c.sides.A.model; picked.B = c.sides.B.model; }
+      SIDES.forEach(side => $('models' + side).querySelectorAll('[data-model]').forEach(b => {
+        const on = b.dataset.model === picked[side];
+        b.classList.toggle('sel', on); b.setAttribute('aria-checked', String(on)); b.disabled = fixed(s) && !on;
         const line = b.querySelector('.keyline'), [text, tone] = keyLine(drivers.find(x => x.id === b.dataset.model) || {});
         if (line.textContent !== text) line.textContent = text;
         line.className = 'keyline' + (tone ? ' ' + tone : '');
-      });
+      }));
       const live = s.link_phase === 'connected' && s.link_live;
-      const done = [allInstructions().length > 0, !!d && ['ok', 'checking'].includes(keyState(d)), !!(live && s.manual), active];
-      const current = active ? 3 : Math.max(0, done.indexOf(false));
+      const a = driver(s, picked.A), b = driver(s, picked.B);
+      const usable = d => !!d && ['ok', 'checking'].includes(keyState(d));
+      const done = [!!(live && s.manual), usable(a) && usable(b) && a.id !== b.id, allInstructions().length > 0,
+                    !!c && ['compare', 'submitted'].includes(c.phase), !!c && c.phase === 'submitted'];
+      const current = done.indexOf(false) < 0 ? 4 : done.indexOf(false);
       STEPS.forEach((id, i) => {
-        $(id).classList.toggle('done', i < 3 && done[i]);
+        $(id).classList.toggle('done', done[i]);
         $(id).classList.toggle('current', i === current);
-        $(id).querySelector('.tick').textContent = i < 3 && done[i] ? '✓ done' : '';
+        $(id).querySelector('.tick').textContent = done[i] ? '✓ done' : '';
       });
-      instructionBoxes().forEach(t => { t.disabled = active || !!s.running; });
-      $('instructionList').querySelectorAll('.remove').forEach(b => { b.disabled = active || !!s.running; });
-      $('addInstruction').disabled = active || !!s.running || instructionBoxes().length >= MAX_INSTRUCTIONS;
-      $('maxSteps').disabled = $('maxMinutes').disabled = active;
-      if (active && ride && ride.max_steps) { $('maxSteps').value = ride.max_steps; $('maxMinutes').value = Math.round(ride.max_minutes); }
-      const closing = !!ride && ['ending', 'reconnecting'].includes(ride.phase);  // the rover is already stopped
-      $('rideStart').hidden = active; $('rideStop').hidden = !active || closing;
-      $('rideStart').disabled = !done.slice(0, 3).every(Boolean) || !!s.running;
-      $('rideStart').textContent = d ? `Start with ${d.label}` : 'Start';
-      $('rideStatus').innerHTML = notice ? `<span class="err">${escHtml(notice)}</span>`
-        : ride && (active || ride.phase === 'error' || ride.phase === 'ended') ? rideLine(ride, run)
-        : 'Start opens a ride on the FrodoBots API (start_ride, recording on) and hands the rover to the model. The ride ends (end_ride, recording off) when the model calls done or give up, at a limit, or on Stop.';
+      instructionBoxes().forEach(t => { t.disabled = fixed(s) || !!s.running; });
+      $('abScene').disabled = fixed(s);
+      $('maxSteps').disabled = $('maxMinutes').disabled = fixed(s);
+      if (c && c.limits && fixed(s)) { $('maxSteps').value = c.limits.steps; $('maxMinutes').value = Math.round(c.limits.minutes); }
+      const closing = !!ride && ['ending', 'reconnecting'].includes(ride.phase);
+      const phase = c ? c.phase : '';
+      $('abStartA').hidden = !!c && phase !== 'submitted';
+      $('abStartA').disabled = active || !!s.running;
+      $('abStartA').textContent = a ? `Start Policy A · ${a.label}` : 'Start Policy A';
+      $('abStartB').hidden = phase !== 'reset';
+      $('abStartB').disabled = active;
+      $('abStartB').textContent = c ? `Start Policy B · ${c.sides.B.label}` : 'Start Policy B';
+      $('abStop').hidden = !active || closing;
+      $('abDiscard').hidden = !c || phase === 'submitted' || active;
+      $('abRetry').hidden = !c || !SIDES.some(side => Object.values(c.sides[side].uploads).some(v => String(v).startsWith('error')));
+      $('abStatus').innerHTML = notice ? `<span class="err">${escHtml(notice)}</span>` : statusLine(c, ride, run);
+      $('abUploads').innerHTML = c ? uploadsLine(c) : '';
+      renderCompare(c);
       $('aiCard').hidden = !ride;
       if (!ride) return;
-      $('aiRide').innerHTML = [ride.ride_id ? `Ride ${escHtml(ride.ride_id)}` : '', ride.mission ? `mission ${escHtml(ride.mission)}` : (ride.ride_id ? 'prompt ride' : ''),
-        ride.run_id ? `run <span class="kbd">${escHtml(ride.run_id)}</span>` : ''].filter(Boolean).join(' · ');
-      $('aiLabel').textContent = `${ride.label} · ${(drivers.find(x => x.id === ride.model) || {}).model || ride.model}`;
+      const side = c ? (c.phase === 'run_b' || (c.phase !== 'run_a' && c.sides.B.phase !== 'waiting') ? 'B' : 'A') : '';
+      $('aiRide').innerHTML = [ride.ride_id ? `Ride ${escHtml(ride.ride_id)}` : '', ride.run_id ? `run <span class="kbd">${escHtml(ride.run_id)}</span>` : ''].filter(Boolean).join(' · ');
+      $('aiLabel').textContent = (side ? `Policy ${side} · ` : '') + `${ride.label} · ${(drivers.find(x => x.id === ride.model) || {}).model || ride.model}`;
       const [word, tone] = !run ? [RIDE[ride.phase] || ride.phase, ride.phase === 'error' ? 'badc' : 'live']
-        : run.running ? [(STATUS[run.status] || run.status) + ((run.stages || []).length > 1 ? ` · instruction ${run.stage + 1}/${run.stages.length}` : ''), 'live'] : outcomeOf(run);
+        : run.running ? [STATUS[run.status] || run.status, 'live'] : outcomeOf(run);
       $('aiState').textContent = word;
       $('aiState').className = 'chip' + (tone ? ' ' + tone : '');
       $('aiDetail').textContent = !run ? (ride.error || ride.detail || '') : run.running ? run.detail : run.note;
@@ -946,57 +1039,6 @@
       if (run && run.picture_seq && run.picture_seq !== pictureSeq) { pictureSeq = run.picture_seq; $('aiPicture').src = '/harness/picture.jpg?seq=' + pictureSeq; }
       $('aiPicture').hidden = !run || !run.picture_seq;
       renderLog(run ? run.log || [] : []);
-      renderScore(h);
-    }
-    // The operator's score for the drive that just ended, sent to the Router as an individual drive.
-    let draft = { run: '', success: null, partial: null };
-    $('aiSuccess').querySelectorAll('[data-success]').forEach(b => b.onclick = () => {
-      draft.success = b.dataset.success === 'true';
-      if (draft.success) draft.partial = 100; else if (draft.partial === 100) draft.partial = null;
-      render(state);
-    });
-    $('aiPartial').querySelectorAll('[data-partial]').forEach(b => b.onclick = () => { draft.partial = Number(b.dataset.partial); render(state); });
-    $('aiPartialValue').addEventListener('input', e => {
-      const v = Number(e.target.value);
-      draft.partial = e.target.value === '' || !(v >= 0 && v <= 100) ? null : v;
-      render(state);
-    });
-    $('aiSend').onclick = async () => {
-      const r = ((state || {}).harness || {}).result;
-      if (!r) return;
-      $('aiSend').disabled = true;
-      const data = await api('/api/harness/score', { run_id: r.run_id, success: draft.success,
-        partial: draft.success ? 100 : draft.partial, comment: $('aiComment').value });
-      if (data.error) $('aiSendState').innerHTML = `<span class="err">${escHtml(data.error)}</span>`;
-    };
-    function renderScore(h) {
-      const r = h.result, box = $('aiScore');
-      if (!r || !r.run_id || !r.send || r.send.state === 'idle') { box.hidden = true; return; }
-      box.hidden = false;
-      if (draft.run !== r.run_id) {
-        draft = { run: r.run_id, success: r.score ? r.score.success : null, partial: r.score ? r.score.partial : null };
-        $('aiComment').value = r.score ? r.score.comment || '' : '';
-      }
-      const send = r.send, locked = ['sending', 'sent', 'unsendable'].includes(send.state);
-      $('aiSuccess').querySelectorAll('[data-success]').forEach(b => {
-        b.setAttribute('aria-checked', String(draft.success !== null && String(draft.success) === b.dataset.success)); b.disabled = locked;
-      });
-      $('aiPartialRow').hidden = draft.success === true;
-      $('aiPartial').querySelectorAll('[data-partial]').forEach(b => {
-        b.setAttribute('aria-checked', String(Number(b.dataset.partial) === draft.partial)); b.disabled = locked;
-      });
-      if (document.activeElement !== $('aiPartialValue')) $('aiPartialValue').value = draft.partial === null ? '' : draft.partial;
-      $('aiPartialValue').disabled = $('aiComment').disabled = locked;
-      const cams = Object.entries(r.videos || {}).map(([name, v]) => `${name} ${v.width}×${v.height} (${v.frames} frames)`).join(' · ');
-      $('aiScoreNote').innerHTML = send.state === 'unsendable' ? `<span class="err">${escHtml(send.detail)}</span>`
-        : `Recorded: ${escHtml(cams || 'no camera')}. Watch the drive, then say how it went. The Router keeps it unpublished until an admin approves it.`;
-      $('aiSend').hidden = ['sent', 'unsendable'].includes(send.state);
-      $('aiSend').disabled = locked || !r.router_ready || draft.success === null || (draft.success === false && draft.partial === null);
-      $('aiSend').textContent = send.state === 'failed' ? 'Send again' : 'Send to the Router';
-      $('aiSendState').innerHTML = !r.router_ready ? '<span class="err">This page has no client token or Router URL, so it cannot send.</span>'
-        : send.state === 'sending' ? `${escHtml(send.detail || 'Sending')}…`
-        : send.state === 'sent' ? `<span class="ok">${escHtml(send.detail)}</span> <span class="kbd">${escHtml(send.drive_id)}</span>`
-        : send.state === 'failed' ? `<span class="err">${escHtml(send.error)}</span>` : '';
     }
     return { render };
   })();

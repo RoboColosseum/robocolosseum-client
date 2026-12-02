@@ -394,10 +394,12 @@ def test_the_open_page_shows_both_ai_drivers(page, monkeypatch):
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'sk-test')
     monkeypatch.delenv('OPENAI_API_KEY', raising=False)
     html = call('/open')[1].decode()
-    # the four steps, in order, then the model run; the Router's A/B evaluation is folded at the bottom
-    order = [html.index(f'id="{name}"') for name in ('step1', 'instruction', 'step2', 'models', 'step3', 'bot',
-                                                     'step4', 'rideStart', 'aiCard', 'routerUrl', 'policyUrl', 'start')]
+    # the five comparison steps, in order, then the model run; the Router-picked A/B evaluation is folded at the bottom
+    order = [html.index(f'id="{name}"') for name in ('step1', 'bot', 'step2', 'modelsA', 'modelsB', 'step3', 'instruction',
+                                                     'step4', 'abStartA', 'abStartB', 'step5', 'abSubmit', 'aiCard',
+                                                     'routerUrl', 'policyUrl', 'start')]
     assert order == sorted(order)
+    assert 'id="addInstruction"' not in html  # both policies get one instruction
     assert '<details class="router-eval">' in html and 'Router evaluation (A/B)' in html
     fine = call('/fine-tuning')[1].decode()
     assert 'id="models"' not in fine and 'id="aiCard"' not in fine and '1 · Router, model and rover' in fine
@@ -630,7 +632,7 @@ def test_the_model_is_told_when_its_moves_go_nowhere():
 def test_the_page_runs_several_instructions_with_its_own_limits(page, monkeypatch):
     operator, call = page
     html = call('/open')[1].decode()
-    for name in ('instructionList', 'addInstruction', 'maxSteps', 'maxMinutes', 'aiStages'):
+    for name in ('instructionList', 'maxSteps', 'maxMinutes', 'aiStages'):
         assert f'id="{name}"' in html
     connect(call)
     script = Scripted([finish(note='At the tree.'), finish(note='Back.')])

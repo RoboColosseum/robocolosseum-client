@@ -35,16 +35,32 @@ def parse_report(message) -> dict[str, float]:
     return result
 
 
+def report_object(message):
+    """The rover's report as it sent it (a JSON object), for recordings that keep every field."""
+    text = message if isinstance(message, str) else bytes(message).decode('utf-8')
+    data = json.loads(text)
+    return data if isinstance(data, dict) else {}
+
+
 class TelemetryStore:
     def __init__(self):
         self._lock = threading.Lock()
         self._latest = None
+        self._report = None
         self.received = 0
 
-    def update(self, values):
+    def update(self, values, report=None):
         with self._lock:
-            self._latest = (dict(values), time.monotonic())
+            now = time.monotonic()
+            self._latest = (dict(values), now)
+            if report is not None:
+                self._report = (dict(report), now)
             self.received += 1
+
+    def latest_report(self):
+        """(the rover's whole last report, monotonic receive time), or None."""
+        with self._lock:
+            return None if self._report is None else (dict(self._report[0]), self._report[1])
 
     def latest(self):
         with self._lock:
@@ -53,6 +69,7 @@ class TelemetryStore:
     def clear(self):
         with self._lock:
             self._latest = None
+            self._report = None
             self.received = 0
 
 
