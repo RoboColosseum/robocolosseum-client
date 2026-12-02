@@ -492,12 +492,12 @@ def test_a_backend_that_needs_a_mission_gets_one_and_failures_are_reported(page,
 
 
 def test_bot_slugs_are_lower_case_with_dashes(page):
-    assert rover_ui.bot_slug(' Hulk-Calf-Beam ') == 'hulk-calf-beam'
-    assert rover_ui.bot_slug('UV Hoth_Tau') == 'uv-hoth-tau'
-    assert rover_ui.bot_slug('--Link.Node  Inert--') == 'link-node-inert'
+    assert rover_ui.bot_slug(' My-Rover-One ') == 'my-rover-one'
+    assert rover_ui.bot_slug('Test Rover_Two') == 'test-rover-two'
+    assert rover_ui.bot_slug('--Demo.Bot  Three--') == 'demo-bot-three'
     operator, call = page
-    connect(call, bot='UV-Hoth-Tau')
-    assert state(call)['bot'] == 'uv-hoth-tau'
+    connect(call, bot='Test-Rover-Two')
+    assert state(call)['bot'] == 'test-rover-two'
 
 
 class BadKey(Scripted):

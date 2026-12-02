@@ -156,7 +156,7 @@ def load_env_file(path):
 
 
 def bot_slug(text):
-    """A bot slug as FrodoBots names it: lower case, words joined by '-' ('Hulk Calf_Beam' → 'hulk-calf-beam')."""
+    """A bot slug as FrodoBots names it: lower case, words joined by '-' ('My Rover_One' → 'my-rover-one')."""
     return re.sub(r'[^a-z0-9]+', '-', str(text or '').strip().lower()).strip('-')
 
 
@@ -1341,7 +1341,7 @@ OPEN_SETUP = r"""<section class="card" id="connect"><div class="head"><h2>Run a 
 <li class="step" id="step2"><div class="step-head"><span class="num">2</span><h3>Pick the model</h3><span class="tick"></span></div>
 <div class="models" id="models" role="radiogroup" aria-label="Model"></div></li>
 <li class="step" id="step3"><div class="step-head"><span class="num">3</span><h3>Connect the rover</h3><span class="tick"></span></div>
-<div class="row"><label>Bot slug<input id="bot" placeholder="uv-hoth-tau"></label><button id="connectBtn" class="primary">Connect</button><button id="disconnectBtn" hidden>Disconnect</button></div>
+<div class="row"><label>Bot slug<input id="bot" placeholder="your-bot-slug"></label><button id="connectBtn" class="primary">Connect</button><button id="disconnectBtn" hidden>Disconnect</button></div>
 <div id="status" class="muted"></div></li>
 <li class="step" id="step4"><div class="step-head"><span class="num">4</span><h3>Start</h3><span class="tick"></span></div>
 <div class="row limits"><label>Max steps<input id="maxSteps" type="number" min="5" max="200" step="1" value="60"></label>
@@ -1374,7 +1374,7 @@ FINE_SETUP = r"""<section class="card" id="connect"><h2>1 · Router, model and r
 <div class="row"><label>Policy Server (the model)<input id="policyUrl" placeholder="{{POLICY_PLACEHOLDER}}" spellcheck="false" autocomplete="off"></label><button id="applyEndpoints">Apply</button></div>
 <div id="endpointInfo" class="muted"></div><div class="muted"><small>{{POLICY_HINT}}</small></div>
 <h3>Rover</h3>
-<div class="row"><label>Bot slug<input id="bot" placeholder="link-node-inert"></label><button id="connectBtn" class="primary">Connect</button><button id="disconnectBtn" hidden>Disconnect</button><button id="list">List missions</button></div>
+<div class="row"><label>Bot slug<input id="bot" placeholder="your-bot-slug"></label><button id="connectBtn" class="primary">Connect</button><button id="disconnectBtn" hidden>Disconnect</button><button id="list">List missions</button></div>
 <div id="status" class="muted"></div>
 <div class="row"><label>Mission<select id="mission"><option value="">— choose after listing —</option></select></label>
 <label>Destination checkpoint<select id="checkpoint"><option value="">last</option></select></label></div>

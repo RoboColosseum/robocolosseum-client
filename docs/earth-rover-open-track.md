@@ -75,7 +75,7 @@ The Open page puts four steps beside the live camera:
 Pressing Start:
 - Calls FrodoBots `/sdk/start_ride` with the RoboColosseum fields:
   ```json
-  {"bot_slug": "uv-hoth-tau",
+  {"bot_slug": "your-bot-slug",
    "robocolosseum": {"model": "gpt-6.2-astra", "prompt": "Drive to the tree and stop next to it.", "run_id": "rc-20261201-143200-a1b2"}}
   ```
   The ride is a prompt ride, with no mission, and the FrodoBots recording starts.
