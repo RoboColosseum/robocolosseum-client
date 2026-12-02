@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 
 from ...navigation import FRONT_CAMERA
-from .session import DEFAULT_API_URL, FrodobotsSession
+from .session import FrodobotsSession
 
 STOP_BUDGET_S = 10.0
 # ``end_ride`` queues a shadow write that clears the rover's channel. It lands a moment later and would knock the
@@ -32,7 +32,7 @@ class FrodobotsRoverLink:
         if self.transport not in ('browser', 'native'):
             raise ValueError("adapter_config.transport must be 'browser' or 'native'")
         self.session = FrodobotsSession(settings['sdk_token'], settings['bot_slug'], settings.get('mission_slug') or '',
-                                        api_url=settings.get('frodobots_api_url', DEFAULT_API_URL))
+                                        api_url=settings.get('frodobots_api_url'))
         self.cameras = list(cameras)
         self.size = size
         self.first_frame_timeout = float(settings.get('first_frame_timeout_s', 15))
@@ -54,6 +54,17 @@ class FrodobotsRoverLink:
     def mission_slug(self):
         return self.session.mission_slug or None
 
+    @property
+    def riding(self):
+        """A ride is open: on a mission, or a prompt ride (RoboColosseum fields, no mission)."""
+        return bool(getattr(self.session, 'riding', self.session.mission_slug))
+
+    @property
+    def ride_id(self):
+        """The FrodoBots ride id, from the ride's channel name (``ride_<id>``); None on the preview."""
+        channel = getattr(self.credentials, 'channel', '') or ''
+        return channel[len('ride_'):] if self.riding and channel.startswith('ride_') and channel[5:].isdigit() else None
+
     def spectator(self):
         """Viewer credentials for the current channel (the operator page plays the cameras itself)."""
         return self.credentials.spectator() if self.started and self.credentials is not None else None
@@ -65,13 +76,19 @@ class FrodobotsRoverLink:
             if component is not None:
                 component.lamp = self.lamp
 
-    def _open(self, mission_slug):
-        """(Re)join the backend session: a ride on ``mission_slug``, or the token-only session when empty.
+    def _open(self, mission_slug, robocolosseum=None):
+        """(Re)join the backend session: a ride on ``mission_slug`` or a prompt ride (``robocolosseum``), or the
+        token-only session when both are empty.
 
-        A ride uses its own Agora channel, so switching tears the media down and joins again.
+        A ride uses its own Agora channel, so switching tears the media down and joins again. The backend call
+        comes first: a refused ride leaves the current connection as it was.
         """
+        if robocolosseum:
+            credentials = self.session.start_ride(mission_slug or '', robocolosseum)
+        else:
+            credentials = self.session.start_ride(mission_slug or '')
         self._teardown_media()
-        self.credentials = self.session.start_ride(mission_slug or '')
+        self.credentials = credentials
         if self.transport == 'browser':
             from .browser import BrowserTransport
             if self.browser is None:
@@ -118,20 +135,36 @@ class FrodobotsRoverLink:
             self.sender.close()
             self.sender = None
 
-    def start(self, mission_slug=None):
+    def start(self, mission_slug=None, robocolosseum=None):
         target = mission_slug or ''
+        if robocolosseum:
+            self._open(target, robocolosseum)  # a ride with RoboColosseum fields; a prompt ride without a mission
+            return
         if self.started and (not target or target == (self.session.mission_slug or '')):
             return  # the preview connection, or already riding this mission
         self._open(target)
 
-    def end_trial(self):
-        """Shared connection: confirmed stop, release the ride, return to the token-only preview."""
+    def end_trial(self, on_ended=None):
+        """Shared connection: confirmed stop, release the ride, return to the token-only preview.
+
+        ``on_ended`` runs once end_ride has returned (the ride and its recording are closed), before the slower
+        return to the preview.
+
+        With ``keep_ride_after_trial`` the link stays on the ride: the page drives the rover back with its video,
+        and the next trial on the same mission reuses the ride (``start`` returns early). Disconnect ends nothing.
+        """
         confirmed = self.stop(confirm=True)
         if not confirmed:
             raise RuntimeError('Rover stop was not confirmed; the ride is still open. '
                                'Check the rover, then end the ride from the FrodoBots app.')
-        if self.session.mission_slug:
+        if self.riding and self.keep_ride:
+            print('Ride kept open (keep_ride_after_trial): drive the rover back from the page; '
+                  'the next trial reuses the ride.', flush=True)
+            return
+        if self.riding:
             self.session.end_ride()
+            if on_ended is not None:
+                on_ended()
             self.started = False
             for attempt in range(1, PREVIEW_RESTORE_ATTEMPTS + 1):
                 time.sleep(PREVIEW_RESTORE_DELAY_S)

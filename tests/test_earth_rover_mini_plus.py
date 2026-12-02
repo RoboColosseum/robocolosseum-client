@@ -11,6 +11,8 @@ import pyarrow.parquet as pq
 import pytest
 from PIL import Image
 
+API = 'https://api.example/api/v1'  # a FrodoBots API base URL for links built in tests
+
 from colosseum_client import adapters, evaluation as e
 from colosseum_client import colosseum_pb2 as pb
 from colosseum_client.lerobot_export import export_trial
@@ -265,6 +267,59 @@ def test_trial_ends_on_done_with_a_confirmed_stop_and_exports(tmp_path, monkeypa
     assert context['goal'] == task['goal'] and 'turns left' in context['state_action_units']
 
 
+def test_local_policy_server_trial_drives_and_ends_on_done(tmp_path, monkeypatch, capsys):
+    """A rover trial whose policy runs on the operator's local Policy Server (cloud LLMs, local VLAs)."""
+    from colosseum_client import local_policy
+
+    class LocalClient(FakeClient):
+        native_control_mode = 'base_velocity'
+        model = {'model_type': 'llm', 'name': 'claude-fable-5-2', 'action_space': 'base_velocity',
+                 'action_dim': 2, 'control_hz': 10, 'max_horizon': 30}
+        built = None
+
+        def __init__(self, config, api_base, **kwargs):
+            super().__init__(done_at=5)
+            type(self).built = (kwargs, self)
+
+        async def connect(self, before_start=None, **kwargs):
+            assert await asyncio.to_thread(before_start, self.model, {}) is True
+            return SimpleNamespace(action_spaces=['base_velocity'])
+
+        async def before_action(self, step):
+            pass
+
+        async def finish(self):
+            self.finished = True
+
+    monkeypatch.setattr(local_policy, 'LocalPolicyClient', LocalClient)
+    created = []
+
+    def factory(config, **options):
+        assert options == {'action_space': 'base_velocity'}
+        created.append(rover.EarthRoverMiniPlusRobot(config))
+        return created[0]
+
+    config = RobotClientConfig(url='ws://localhost', token='t', cameras={'front_image': 'front'},
+                               robot_type=ROVER_TYPE, control_hz=10, image_width=64, image_height=32,
+                               evaluation_dir=str(tmp_path), recording=False,
+                               policy_server_url='ws://127.0.0.1:8000',
+                               adapter_config={'link': 'simulated', 'command_ttl_s': 0.2})
+    task = {'instruction': 'Drive to the pin', 'cameras': ['front_image'], 'max_steps': 500,
+            'goal': {'type': 'gps', 'latitude': 1.5, 'longitude': 103.8},
+            'navigation': {'timeout_s': 300, 'stopped_s': 0.01}}
+    assignment = {'inference_mode': 'local', 'task': task}
+    asyncio.run(e.run_trial(config, assignment, {'id': 'run-1'}, tmp_path / 'run-1', SimpleNamespace(),
+                            robot_factory=factory, confirm_live=lambda model, prepared: True))
+    options, client = LocalClient.built
+    assert options['joint_count'] == 0 and options['has_gripper'] is False
+    assert options['action_spaces'] == {'base_velocity': 2}
+    assert options['navigation'] == task['navigation']
+    assert client.finished and 'declared the task done' in capsys.readouterr().out
+    first = client.observations[0]
+    assert 'navigation_state' in first.state and 'goal_gps' in first.state
+    assert created[0].closed and created[0].link.sent[-1][:2] == (0.0, 0.0)
+
+
 def test_trial_ends_on_the_navigation_timeout(tmp_path, monkeypatch, capsys):
     task = {'instruction': 'Drive', 'cameras': ['front_image'], 'max_steps': 10000,
             'goal': {'type': 'gps', 'latitude': 0.0, 'longitude': 0.0}, 'navigation': {'timeout_s': 0.3, 'stopped_s': 0.01}}
@@ -354,6 +409,57 @@ def test_frodobots_session_mimics_the_sdk_token_and_ride_calls():
     ride = FrodobotsSession('secret', 'frodobot_x', api_url='https://api.example/api/v1', transport=transport)
     ride.start_ride('loop')
     assert calls[-1] == ('POST', '/api/v1/sdk/start_ride', {'bot_slug': 'frodobot_x', 'mission_slug': 'loop'})
+
+
+def test_a_ride_carries_the_robocolosseum_fields_and_a_prompt_ride_needs_no_mission():
+    import httpx
+    from colosseum_client.robots.earth_rover.session import FrodobotsSession, MissionRequired
+    calls, refuse = [], {'on': False}
+    credentials = {'APP_ID': 'app', 'CHANNEL_NAME': 'ride_9876', 'USERID': 42, 'RTC_TOKEN': 'rtc', 'RTM_TOKEN': 'rtm',
+                   'BOT_UID': 'frodobot_x'}
+
+    def handler(request):
+        body = json.loads(request.content or b'{}')
+        calls.append((request.url.path.rsplit('/', 1)[-1], body))
+        if refuse['on'] and request.url.path.endswith('/start_ride') and 'mission_slug' not in body:
+            return httpx.Response(404, json={'error': 'Mission not found'})
+        return httpx.Response(200, json=credentials)
+    fields = {'model': 'gpt-6.2-astra', 'prompt': 'Drive to the tree and stop next to it.', 'run_id': 'rc-1', 'extra': 'x'}
+    session = FrodobotsSession('secret', 'frodobot_x', api_url='https://api.example/api/v1', transport=httpx.MockTransport(handler))
+    assert session.start_ride('', fields).channel == 'ride_9876'
+    assert session.riding and session.prompt_ride and not session.mission_slug
+    session.end_ride()
+    assert calls == [('start_ride', {'bot_slug': 'frodobot_x', 'robocolosseum': {
+                          'model': 'gpt-6.2-astra', 'prompt': 'Drive to the tree and stop next to it.', 'run_id': 'rc-1'}}),
+                     ('end_ride', {'bot_slug': 'frodobot_x'})]
+    assert not session.riding
+    session.end_ride()  # nothing open: no call
+    assert len(calls) == 2
+
+    refuse['on'] = True  # today's backend: a ride needs a mission
+    with pytest.raises(MissionRequired):
+        session.start_ride('', fields)
+    assert not session.riding  # a refused ride changes nothing
+    session.start_ride('plaza', fields)
+    assert calls[-1] == ('start_ride', {'bot_slug': 'frodobot_x', 'mission_slug': 'plaza', 'robocolosseum': {
+        'model': 'gpt-6.2-astra', 'prompt': 'Drive to the tree and stop next to it.', 'run_id': 'rc-1'}})
+    assert session.riding and not session.prompt_ride
+
+
+def test_a_refused_ride_keeps_the_preview_connection():
+    from colosseum_client.robots.earth_rover.frodobots_link import FrodobotsRoverLink
+    from colosseum_client.robots.earth_rover.session import MissionRequired
+    link = FrodobotsRoverLink({'sdk_token': 't', 'bot_slug': 'frodobot_x', 'frodobots_api_url': API}, ['front_image'], (512, 288))
+    torn = []
+    link._teardown_media = lambda: torn.append(True)
+    link.started = True
+
+    def refuse(mission, fields=None):
+        raise MissionRequired('/sdk/start_ride', 404, 'Mission not found')
+    link.session.start_ride = refuse
+    with pytest.raises(MissionRequired):
+        link.start('', robocolosseum={'model': 'm', 'prompt': 'p', 'run_id': 'r'})
+    assert torn == [] and link.started and not link.riding and link.ride_id is None
 
 
 
@@ -480,7 +586,7 @@ def test_frodobots_link_switches_between_preview_and_ride(monkeypatch):
     monkeypatch.setattr(video_module, 'AgoraVideo', Video)
     monkeypatch.setattr(telemetry_module, 'RtmTelemetry', Telemetry)
     monkeypatch.setattr(commands_module, 'RtmRestSender', Sender)
-    link = module.FrodobotsRoverLink({'sdk_token': 'secret', 'bot_slug': 'frodobot_x', 'first_frame_timeout_s': 1, 'transport': 'native'},
+    link = module.FrodobotsRoverLink({'sdk_token': 'secret', 'bot_slug': 'frodobot_x', 'frodobots_api_url': API, 'first_frame_timeout_s': 1, 'transport': 'native'},
                                      ['front_image'], (2, 2))
     link.session = FrodobotsSession('secret', 'frodobot_x', api_url='https://api.example/api/v1', transport=httpx.MockTransport(handler))
     link.start()  # preview
@@ -540,7 +646,7 @@ def test_end_trial_waits_out_the_ride_release_and_retries_the_preview(monkeypatc
     from colosseum_client.robots.earth_rover import frodobots_link as module
     monkeypatch.setattr(module, 'PREVIEW_RESTORE_DELAY_S', 0.0)
     calls = []
-    link = module.FrodobotsRoverLink({'sdk_token': 'secret', 'bot_slug': 'frodobot_x'}, ['front_image'], (2, 2))
+    link = module.FrodobotsRoverLink({'sdk_token': 'secret', 'bot_slug': 'frodobot_x', 'frodobots_api_url': API}, ['front_image'], (2, 2))
     link.session = SimpleNamespace(mission_slug='plaza', end_ride=lambda: calls.append('end_ride'))
     link.started = True
     monkeypatch.setattr(link, 'stop', lambda confirm=True: True)
@@ -551,8 +657,9 @@ def test_end_trial_waits_out_the_ride_release_and_retries_the_preview(monkeypatc
             raise RuntimeError('No front camera frame within 15s')
         link.started = True
     monkeypatch.setattr(link, '_open', flaky_open)
-    link.end_trial()
-    assert calls == ['end_ride', ('open', ''), ('open', '')] and link.started
+    link.end_trial(on_ended=lambda: calls.append('ended'))
+    # the ride is reported ended as soon as end_ride returns, before the slower return to the preview
+    assert calls == ['end_ride', 'ended', ('open', ''), ('open', '')] and link.started
 
     def dead_open(mission_slug):
         calls.append(('open', mission_slug))
@@ -570,13 +677,29 @@ def test_keep_ride_after_trial_leaves_the_ride_open_on_close():
     from colosseum_client.robots.earth_rover import frodobots_link as module
     for keep, expected in ((False, ['end_ride']), (True, [])):
         calls = []
-        settings = {'sdk_token': 'secret', 'bot_slug': 'frodobot_x', 'keep_ride_after_trial': keep}
+        settings = {'sdk_token': 'secret', 'bot_slug': 'frodobot_x', 'frodobots_api_url': API, 'keep_ride_after_trial': keep}
         link = module.FrodobotsRoverLink(settings, ['front_image'], (2, 2))
         link.session = SimpleNamespace(mission_slug='plaza', end_ride=lambda: calls.append('end_ride'),
                                        close=lambda: calls.append('close'))
         link.credentials = SimpleNamespace(channel='ride_42')
         link.close()
         assert calls == expected + ['close'] and not link.started
+
+
+def test_keep_ride_after_trial_stays_on_the_ride_between_trials(tmp_path, monkeypatch):
+    """The operator page ends trials with end_trial: keeping the ride keeps its video for the drive back."""
+    from colosseum_client.robots.earth_rover import frodobots_link as module
+    calls = []
+    settings = {'sdk_token': 'secret', 'bot_slug': 'frodobot_x', 'frodobots_api_url': API, 'keep_ride_after_trial': True}
+    link = module.FrodobotsRoverLink(settings, ['front_image'], (2, 2))
+    link.session = SimpleNamespace(mission_slug='plaza', end_ride=lambda: calls.append('end_ride'))
+    link.started = True
+    monkeypatch.setattr(link, 'stop', lambda confirm=True: True)
+    monkeypatch.setattr(link, '_open', lambda mission_slug: calls.append(('open', mission_slug)))
+    link.end_trial()
+    link.start('plaza')  # the next trial on the same mission reuses the ride
+    assert calls == [] and link.started
+    rover.EarthRoverMiniPlusRobot(rover_config(tmp_path, keep_ride_after_trial=True)).close()  # the adapter accepts it
 
 
 def test_staleness_limits_are_configurable(tmp_path, monkeypatch):
@@ -605,3 +728,20 @@ def test_simulated_rover_turns_left_on_positive_angular():
     link._updated -= 1.0
     link.send(1.0, 0.0)  # heading north-west: latitude and longitude both move, longitude decreases
     assert link.state['latitude'] > 37.0 and link.state['longitude'] < -122.0
+
+
+def test_frodobots_api_url_comes_from_the_environment(monkeypatch):
+    import httpx
+    from colosseum_client.robots.earth_rover.session import FrodobotsSession
+    seen = []
+    transport = httpx.MockTransport(lambda request: seen.append(str(request.url)) or httpx.Response(
+        200, json={'APP_ID': 'app', 'CHANNEL_NAME': 'c', 'USERID': 1, 'RTC_TOKEN': 'r', 'RTM_TOKEN': 'm', 'BOT_UID': 'b'}))
+    monkeypatch.setenv('FRODOBOTS_API_URL', 'https://env.example/api/v1')
+    FrodobotsSession('secret', 'frodobot_x', transport=transport).start_ride()
+    FrodobotsSession('secret', 'frodobot_x', api_url='https://config.example/api/v1', transport=transport).start_ride()
+    assert seen == ['https://env.example/api/v1/sdk/token', 'https://config.example/api/v1/sdk/token']  # the config wins
+    monkeypatch.delenv('FRODOBOTS_API_URL')
+    with pytest.raises(ValueError, match='FRODOBOTS_API_URL'):
+        FrodobotsSession('secret', 'frodobot_x', transport=transport)
+    with pytest.raises(ValueError, match='https://'):
+        FrodobotsSession('secret', 'frodobot_x', api_url='frodobots.example', transport=transport)

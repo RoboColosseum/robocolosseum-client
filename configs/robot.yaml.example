@@ -1,7 +1,7 @@
 ## --- Connection and robot ---
 
-## Router WebSocket address.
-router_url: wss://robocolosseum-api.onrender.com
+## Router WebSocket address. Leave it out to use ROBOCOLOSSEUM_ROUTER_URL from the environment (.env).
+# router_url: wss://YOUR_ROUTER
 
 ## Obtain your Client Token from an admin.
 token: clt_replace_with_token_from_admin
@@ -29,6 +29,9 @@ scene: office
 
 ## Evaluator name stored with the evaluation.
 evaluator: local-tester
+# This robot's name in the Router's robot list (Admin → Robots); every evaluation records it.
+# A name the Router does not know yet is added to the list.
+# bot: REPLACE_WITH_ROBOT_NAME
 
 ## Local Policy Server address. Set null to use remote inference through the Router.
 policy_server_url: ws://localhost:8000

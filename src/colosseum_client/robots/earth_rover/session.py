@@ -5,17 +5,33 @@ organizer ``sdk_access_token``, exactly as the Earth Rovers SDK does: with a mis
 ``/sdk/start_ride`` opens a recorded ride; without one, ``/sdk/token`` grants the
 bot and its credentials (no ride row, no platform recording). ``/sdk/end_ride``
 releases a ride.
+
+A ride can also carry RoboColosseum fields (``robocolosseum``: model, prompt, run_id). A backend that accepts
+them opens a prompt ride without a mission; one that still needs a mission answers 404 "Mission not found",
+raised as ``MissionRequired`` so the caller can retry on a mission.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import time
 
 import httpx
 
-DEFAULT_API_URL = 'https://frodobots-web-api.onrender.com/api/v1'
+API_URL_ENV = 'FRODOBOTS_API_URL'  # the FrodoBots API base URL (ending in /api/v1) lives in .env, not in the code
 TOKEN_LIFETIME_S = 6 * 3600  # Backend privilege expiry; re-run start_ride before it passes.
 REQUIRED_KEYS = ('APP_ID', 'CHANNEL_NAME', 'USERID', 'RTC_TOKEN', 'RTM_TOKEN', 'BOT_UID')
+ROBOCOLOSSEUM_FIELDS = ('model', 'prompt', 'run_id')
+
+
+class FrodobotsError(RuntimeError):
+    def __init__(self, path, status, detail=''):
+        super().__init__(f'FrodoBots {path} failed ({status})' + (f': {detail}' if detail else ''))
+        self.path, self.status, self.detail = path, status, detail
+
+
+class MissionRequired(FrodobotsError):
+    """This backend still needs an SDK mission to open a ride; it refused a prompt ride without one."""
 
 
 @dataclass(frozen=True)
@@ -43,15 +59,31 @@ class RideCredentials:
         return {'appid': self.app_id, 'channel': self.channel, 'uid': self.spectator_user_id, 'rtcToken': self.spectator_rtc_token}
 
 
+def frodobots_api_url(value=None):
+    """The FrodoBots API base URL: the config's value, else FRODOBOTS_API_URL from the environment."""
+    url = (value or os.environ.get(API_URL_ENV, '')).strip()
+    if not url:
+        raise ValueError(f'Set {API_URL_ENV} in .env (the FrodoBots API base URL) or adapter_config.frodobots_api_url')
+    if not url.startswith(('https://', 'http://')):
+        raise ValueError(f'The FrodoBots API URL must start with https:// or http://, got {url!r}')
+    return url
+
+
 class FrodobotsSession:
-    def __init__(self, token, bot_slug, mission_slug='', *, api_url=DEFAULT_API_URL, timeout=30, transport=None):
+    def __init__(self, token, bot_slug, mission_slug='', *, api_url=None, timeout=30, transport=None):
         if not token or not bot_slug:
             raise ValueError('sdk_token and bot_slug are required')
         self.bot_slug = bot_slug
         self.mission_slug = mission_slug or ''
-        self.http = httpx.Client(base_url=api_url.rstrip('/'), timeout=timeout, trust_env=False,
+        self.http = httpx.Client(base_url=frodobots_api_url(api_url).rstrip('/'), timeout=timeout, trust_env=False,
                                  headers={'Authorization': f'Bearer {token}'}, transport=transport)
         self.credentials = None
+        self.prompt_ride = False  # a ride opened with RoboColosseum fields and no mission
+
+    @property
+    def riding(self):
+        """A ride (with a mission, or a prompt ride) is open; the token-only preview is not a ride."""
+        return bool(self.mission_slug) or self.prompt_ride
 
     def _request(self, method, path, **kwargs):
         response = self.http.request(method, path, **kwargs)
@@ -62,7 +94,7 @@ class FrodobotsSession:
                 detail = body.get('error') or body.get('message') or '' if isinstance(body, dict) else ''
             except ValueError:
                 pass
-            raise RuntimeError(f'FrodoBots {path} failed ({response.status_code})' + (f': {detail}' if detail else ''))
+            raise FrodobotsError(path, response.status_code, detail)
         return response.json()
 
     def missions(self):
@@ -75,18 +107,31 @@ class FrodobotsSession:
         data = self._request('POST', '/sdk/checkpoints_list', json={'bot_slug': self.bot_slug, 'mission_slug': mission_slug})
         return sorted((dict(item) for item in data.get('checkpoints_list') or []), key=lambda item: int(item.get('sequence', 0)))
 
-    def start_ride(self, mission_slug=None):
+    def start_ride(self, mission_slug=None, robocolosseum=None):
         """Acquire the rover for this account; a repeated call rejoins the same active ride.
 
-        Without a mission this is the SDK's token-only session: the backend still
-        checks that nobody else holds the bot and points the rover at our channel.
+        Without a mission or RoboColosseum fields this is the SDK's token-only session: the backend still
+        checks that nobody else holds the bot and points the rover at our channel. ``robocolosseum``
+        (model, prompt, run_id) is stored on the ride; without a mission it asks for a prompt ride.
         """
-        if mission_slug is not None:
-            self.mission_slug = mission_slug or ''
-        if self.mission_slug:
-            data = self._request('POST', '/sdk/start_ride', json={'bot_slug': self.bot_slug, 'mission_slug': self.mission_slug})
+        mission = self.mission_slug if mission_slug is None else (mission_slug or '')
+        fields = {key: str(robocolosseum[key]) for key in ROBOCOLOSSEUM_FIELDS if (robocolosseum or {}).get(key)}
+        if mission or fields:
+            body = {'bot_slug': self.bot_slug}
+            if mission:
+                body['mission_slug'] = mission
+            if fields:
+                body['robocolosseum'] = fields
+            try:
+                data = self._request('POST', '/sdk/start_ride', json=body)
+            except FrodobotsError as exc:
+                if not mission and exc.status == 404 and 'mission' in exc.detail.lower():
+                    raise MissionRequired(exc.path, exc.status, exc.detail) from exc
+                raise
         else:
             data = self._request('POST', '/sdk/token', json={'bot_slug': self.bot_slug})
+        self.mission_slug = mission
+        self.prompt_ride = bool(fields) and not mission
         missing = [key for key in REQUIRED_KEYS if not data.get(key)]
         if missing:
             raise RuntimeError('FrodoBots start_ride response lacks ' + ', '.join(missing))
@@ -101,13 +146,17 @@ class FrodobotsSession:
 
     def end_ride(self):
         """Release the rover. A missing active ride (404) counts as already ended; token-only sessions have no ride."""
-        if not self.mission_slug:
+        if not self.riding:
             self.credentials = None
             return
+        body = {'bot_slug': self.bot_slug}
+        if self.mission_slug:
+            body['mission_slug'] = self.mission_slug
         try:
-            response = self.http.post('/sdk/end_ride', json={'bot_slug': self.bot_slug, 'mission_slug': self.mission_slug})
+            response = self.http.post('/sdk/end_ride', json=body)
             if response.is_error and response.status_code != 404:
                 raise RuntimeError(f'FrodoBots /sdk/end_ride failed ({response.status_code})')
+            self.prompt_ride = False
         finally:
             self.credentials = None
 

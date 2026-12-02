@@ -19,14 +19,13 @@ import time
 
 from colosseum_client.navigation import FRONT_CAMERA, REAR_CAMERA
 from colosseum_client.robots.earth_rover.frodobots_link import FrodobotsRoverLink
-from colosseum_client.robots.earth_rover.session import DEFAULT_API_URL
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--bot-slug', required=True)
     parser.add_argument('--mission-slug', default='', help='omit for a token-only session (no ride, no platform recording)')
-    parser.add_argument('--api-url', default=DEFAULT_API_URL)
+    parser.add_argument('--api-url', help='FrodoBots API base URL (default: FRODOBOTS_API_URL from the environment)')
     parser.add_argument('--transport', choices=['browser', 'native'], default='browser')
     parser.add_argument('--seconds', type=float, default=20, help='observation window')
     parser.add_argument('--drive', action='store_true', help='send a short forward then left command (operator present)')

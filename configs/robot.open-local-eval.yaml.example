@@ -11,6 +11,9 @@ use_local_action_contract: false
 track: 1
 scene: example-scene
 evaluator: local-operator
+# This robot's name in the Router's robot list (Admin → Robots); every evaluation records it.
+# A name the Router does not know yet is added to the list.
+# bot: REPLACE_WITH_ROBOT_NAME
 instruction: ""
 max_trial_steps: 1
 control_hz: 15
