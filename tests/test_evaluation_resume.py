@@ -33,6 +33,9 @@ def test_publish_before_upload_and_resume_failed_submission(tmp_path, monkeypatc
             if path == '/reset': return {'discarded':None}
             if path.startswith('/tasks?'):
                 return {'tasks':[assignment['task']]}
+            if path == '/next':
+                # Older Routers reject unknown fields, so an unset robot name is not sent at all.
+                assert 'bot' not in body
             if path == '/next' and track == 'fine-tuning':
                 assert body['task_id']=='cup-task'
             if path == '/next' and submissions:

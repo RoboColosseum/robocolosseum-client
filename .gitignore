@@ -8,3 +8,7 @@ configs/*.yaml
 eval_runs/
 eval_review_cache/
 local/
+# Local secrets: API keys and SDK tokens (see docs/earth-rover-open-track.md).
+.env
+.env.*
+!.env.example

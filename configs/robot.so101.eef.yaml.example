@@ -6,6 +6,9 @@ robot_type: so101
 track: 1
 scene: REPLACE_WITH_SCENE_DESCRIPTION
 evaluator: REPLACE_WITH_EVALUATOR_NAME
+# This robot's name in the Router's robot list (Admin → Robots); every evaluation records it.
+# A name the Router does not know yet is added to the list.
+# bot: REPLACE_WITH_ROBOT_NAME
 policy_server_url: ws://127.0.0.1:8000
 llm_control_mode: eef_delta_pose
 # Direct official API credentials. Export these in the Client terminal;

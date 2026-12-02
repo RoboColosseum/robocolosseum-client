@@ -1,11 +1,27 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 import re
 from pathlib import Path
 from typing import Any, Mapping
 
 import yaml
+
+ROUTER_URL_ENV = "ROBOCOLOSSEUM_ROUTER_URL"
+
+
+def router_url_from_env() -> str:
+    """The Router's WebSocket URL from ROBOCOLOSSEUM_ROUTER_URL, or "" when unset.
+
+    The variable may hold the browser address (https://host, any path dropped) or the wss:// URL itself.
+    """
+    from urllib.parse import urlsplit, urlunsplit
+    text = os.environ.get(ROUTER_URL_ENV, "").strip()
+    parts = urlsplit(text)
+    if parts.scheme in ("https", "http") and parts.netloc:
+        return urlunsplit(("wss" if parts.scheme == "https" else "ws", parts.netloc, "", "", ""))
+    return text
 
 
 @dataclass(frozen=True)
@@ -20,6 +36,8 @@ class RobotClientConfig:
     country: str = ""
     scene: str = ""
     evaluator: str = ""
+    # The physical robot this computer drives, by its name in the Router's robot list.
+    bot: str = ""
     track: str = ""
     policy_server_url: str = ""
     policy_ping_interval: int = 20
@@ -110,6 +128,8 @@ class RobotClientConfig:
             if "url" in value and value["url"] != value["router_url"]:
                 raise ValueError("url and router_url disagree")
             value["url"] = value.pop("router_url")
+        if "url" not in value and router_url_from_env():
+            value["url"] = router_url_from_env()  # the Router address lives in .env, not in the config
         raw_track = value.get("track", "")
         if type(raw_track) not in (str, int) or raw_track not in ("", 1, 2, "open", "fine-tuning"):
             raise ValueError("track must be 1 (Open) or 2 (Fine-tuning)")
@@ -126,7 +146,7 @@ class RobotClientConfig:
             value.setdefault("cameras", {})
         allowed = {
             "policy_ping_interval", "policy_ping_timeout",
-            "institution", "country", "test", "use_local_action_contract", "scene", "evaluator", "track", "policy_server_url", "prepare_timeout",
+            "institution", "country", "test", "use_local_action_contract", "scene", "evaluator", "bot", "track", "policy_server_url", "prepare_timeout",
             "robot_type", "adapter", "adapter_config", "api_url", "evaluation_dir", "recording", "roboeval_setup", "roboeval_state_hz", "skip_upload", "max_trial_steps",
             "url", "dataset_url", "dataset_token", "dataset_token_file",
             "token", "llm_api_keys", "llm_account_logins", "llm_control_mode",
@@ -144,7 +164,8 @@ class RobotClientConfig:
         if unknown:
             raise ValueError(f"robot config contains unsupported keys: {', '.join(sorted(unknown))}")
         if missing:
-            raise ValueError(f"robot config is missing: {', '.join(sorted(missing))}")
+            hint = f" (set router_url in the config or {ROUTER_URL_ENV} in the environment)" if "url" in missing else ""
+            raise ValueError(f"robot config is missing: {', '.join(sorted(missing))}{hint}")
         if not isinstance(value["url"], str) or not value["url"].startswith(("ws://", "wss://")):
             raise ValueError("url must use ws:// or wss://")
         if not isinstance(value["token"], str) or not value["token"]:
@@ -179,6 +200,7 @@ class RobotClientConfig:
             institution=value.get("institution", ""),
             country=value.get("country", ""),
             evaluator=value.get("evaluator", ""),
+            bot=value.get("bot") or "",
             track=value["track"],
             policy_server_url=value["policy_server_url"],
             policy_ping_interval=value.get("policy_ping_interval", cls.policy_ping_interval),
@@ -261,6 +283,8 @@ class RobotClientConfig:
             raise ValueError("scene must be a string of at most 4000 characters")
         if not isinstance(config.evaluator, str) or len(config.evaluator) > 200:
             raise ValueError("evaluator must be a string of at most 200 characters")
+        if not isinstance(config.bot, str) or len(config.bot.strip()) > 100 or any(ord(c) < 32 for c in config.bot):
+            raise ValueError("bot must be the robot's name: at most 100 printable characters")
         if config.prepare_timeout > 1800:
             raise ValueError("prepare_timeout must not exceed 1800 seconds")
         if not isinstance(config.institution, str) or len(config.institution) > 200 or any(ord(c) < 32 for c in config.institution):

@@ -73,11 +73,18 @@ first thing to run on a new rover or operator machine.
 
 ## Operator page
 
-`colosseum-rover-ui configs/robot.yaml` opens http://127.0.0.1:8770 and works
-like the SDK dashboard: enter the bot and press **Connect** (a token-only
-session: live front camera and telemetry, no ride yet), pick one of its
-missions and the destination checkpoint, choose the track and whether the
-rover may move, and **Start session**. A trial switches that same connection
+`colosseum-rover-ui configs/robot.yaml` opens http://127.0.0.1:8770, a landing
+page with one operator page per track: **`/open`** (Open track A/B comparisons,
+see [earth-rover-open-track.md](earth-rover-open-track.md)) and
+**`/fine-tuning`** (one policy per trial on a mission's fixed task). It first
+loads the Client's `.env` (`--env-file`, default `./.env`: `OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY`, `FRODOBOTS_SDK_TOKEN`, optional `COLOSSEUM_CLIENT_TOKEN`),
+so `robot.yaml` only names them with `env:`. Each page takes the Router and
+Policy Server URLs pasted by the operator (**Router and model**, **Apply**).
+Then it works like the SDK dashboard: enter the bot and press **Connect** (a
+token-only session: live front camera and telemetry, no ride yet), pick one of
+its missions and the destination checkpoint, choose whether the rover may
+move, and start the session. A trial switches that same connection
 to a ride on the mission and returns to the preview when it ends. The page
 runs exactly the terminal flow, so every question (start trial, score 0–4,
 preference) appears as a form; it also shows whether the Router is reachable,
@@ -172,3 +179,31 @@ the SDK endpoints from the trial and turns `/checkpoint-reached` into `done`.
 Its `/control` values are SDK commands, so the operator config for such a
 policy keeps `max_linear: 1.0` and `max_angular: 1.0` (the policy applies its
 own speed caps); with lower limits the same values must be passed to the bridge.
+
+## Local Policy Server (cloud LLMs)
+
+Rover trials can also run their policy on the operator's own local Policy
+Server, like YAM, Franka and SO-101. Set `policy_server_url` and the Client asks
+the Router for local assignments; the Router then offers the registered rover
+models whose provider the Client can call. Claude, GPT and Grok drive through
+the Policy Server's rover agent (`colosseum-policy-server/docs/earth-rover-agent.md`):
+each turn the model sees the front camera and the GPS distance and direction to
+the goal, sends one short `drive` command, and the rover stops while it thinks.
+`done` or `give_up` ends the trial with a zero `done` plan; the operator scores it
+as usual.
+
+```yaml
+policy_server_url: ws://127.0.0.1:8000
+deadline_ms: 120000          # one turn can take several LLM calls
+llm_api_keys:
+  openai: env:OPENAI_API_KEY
+  anthropic: env:ANTHROPIC_API_KEY
+# or Claude through the operator's Claude subscription:
+# llm_account_logins: {anthropic: claude-code}
+```
+
+The task's goal reaches the rover adapter from the assignment, and the goal
+GPS or photo reaches the model in every observation. The Client also passes the
+task's `navigation` limits to the Policy Server, so the model knows how much
+time is left. Give LLM tasks a longer `navigation.timeout_s` than continuous
+policies need: stop-and-look turns take several seconds each.

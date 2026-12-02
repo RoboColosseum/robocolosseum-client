@@ -66,7 +66,10 @@ class EvalAPI:
             headers={'Authorization': f'Bearer {config.token}', 'X-Colosseum-Institution': quote(config.institution.strip(),safe='')}, timeout=30, trust_env=False, verify=ssl.create_default_context())
 
     def request(self, method, path, body=None):
-        if method.upper() == 'POST' and path == '/next' and getattr(self.config, 'llm_api_urls', []):
+        # Declare the configured LLM providers unless the caller already declared its own (a client that runs the
+        # models itself, such as the rover operator page, knows which providers it serves).
+        if (method.upper() == 'POST' and path == '/next' and getattr(self.config, 'llm_api_urls', [])
+                and 'llm_providers' not in (body or {})):
             body = {**body, 'llm_api_urls': self.config.llm_api_urls,
                     'llm_providers': self.config.llm_providers}
         response = self.client.request(method, '/api/eval' + path, json=body,
@@ -81,9 +84,12 @@ class EvalAPI:
         return response.json()
 
     def upload(self, run_id, camera, path):
+        self.upload_to(f'/runs/{run_id}/videos/{camera}', path)
+
+    def upload_to(self, route, path):
+        """Upload one MP4 to a Router video route: upload-url, then a signed S3 PUT and complete, or a local PUT."""
         with path.open('rb') as source:
             checksum = base64.b64encode(sha256_stream(source)).decode()
-        route = f'/runs/{run_id}/videos/{camera}'
         target = self.request('POST', route + '/upload-url',
                               {'size': path.stat().st_size, 'checksum_sha256': checksum})
         if target.get('complete'):
@@ -235,10 +241,10 @@ def rover_session(config):
     settings = config.adapter_config
     if config.test or settings.get('link', 'frodobots') != 'frodobots':
         return None
-    from .robots.earth_rover.session import DEFAULT_API_URL, FrodobotsSession
+    from .robots.earth_rover.session import FrodobotsSession
     from .robots.earth_rover_mini_plus import resolve_secret
     return FrodobotsSession(resolve_secret(settings.get('sdk_token')), settings.get('bot_slug'),
-                            api_url=settings.get('frodobots_api_url', DEFAULT_API_URL))
+                            api_url=settings.get('frodobots_api_url'))
 
 
 def select_rover_mission(config, session):
@@ -277,6 +283,15 @@ def mission_goal(session, mission, checkpoint=None):
             raise ValueError(f"Mission {mission['slug']} has no checkpoint {checkpoint}")
     return {'type': 'gps', 'latitude': float(target['latitude']), 'longitude': float(target['longitude']),
             'mission_slug': mission['slug'], 'checkpoint': int(target.get('sequence', len(checkpoints)))}
+
+
+def robot_name(config):
+    """The robot the Router records for each evaluation: bot in robot.yaml, else a rover's FrodoBots slug."""
+    if config.bot.strip():
+        return config.bot.strip()
+    if config.robot_type == ROVER_TYPE and not config.test:
+        return str(config.adapter_config.get('bot_slug') or '').strip()
+    return ''
 
 
 def select_rover_task(api, config):
@@ -398,17 +413,20 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                 roboeval.fail(error)
         local_mode = assignment.get('inference_mode', 'remote') == 'local'
         if local_mode:
-            if not config.test and config.robot_type not in {'franka', 'yam', 'so101'}:
-                raise ValueError('Local Policy evaluation currently supports robot_type: franka, yam or so101')
+            if not config.test and config.robot_type not in {'franka', 'yam', 'so101', ROVER_TYPE}:
+                raise ValueError('Local Policy evaluation currently supports robot_type: '
+                                 f'franka, yam, so101 or {ROVER_TYPE}')
             from .local_policy import LocalPolicyClient
             joint_count, action_spaces = {
                 'yam': (12, {'joint_position': 14, 'eef_abs_pose': 14}),
                 'so101': (5, {'joint_position': 6}),
+                ROVER_TYPE: (0, {'base_velocity': 2}),
             }.get(config.robot_type, (7, {'joint_position': 8, 'joint_velocity': 8, 'cartesian_position': 7}))
             client = LocalPolicyClient(
                 config, api_url(config), robot_type=config.robot_type,
-                joint_count=joint_count, has_gripper=True, control_hz=config.control_hz,
-                action_spaces=action_spaces,
+                joint_count=joint_count, has_gripper=config.robot_type != ROVER_TYPE,
+                control_hz=config.control_hz, action_spaces=action_spaces,
+                navigation=task.get('navigation') if config.robot_type == ROVER_TYPE else None,
             )
         else:
             prepare_recording()
@@ -878,6 +896,9 @@ def run_evaluation(config, *, track=None, resume=None, abort=None, execute_actio
                     **({'country': config.country.strip().upper()} if config.country.strip() else {}),
                     'inference_mode': mode, 'test': config.test, 'recording': config.recording, 'max_steps': config.max_trial_steps,
                     'cameras': list(config.cameras), **({'task_id': task_id} if track == 'fine-tuning' else {})}
+                bot = robot_name(config)
+                if bot:
+                    request['bot'] = bot
                 if config.robot_type == ROVER_TYPE and track == 'open':
                     # Open Track rover trials name their destination; Fine-tuning tasks registered one.
                     request['goal'] = rover_goal(config)
@@ -932,6 +953,9 @@ def run_evaluation(config, *, track=None, resume=None, abort=None, execute_actio
                             elif config.robot_type == 'so101':
                                 print('SO101 initialization enables motor torque; shutdown returns to the '
                                       'start pose, then releases torque.')
+                            elif config.robot_type == ROVER_TYPE:
+                                print('The rover drives as soon as the policy answers. Keep its path clear; '
+                                      'Ctrl-C (or STOP on the operator page) ends the trial.')
                             else:
                                 print('RobotEnv initialization may reset the robot before any model action.')
                             return yes_no('Confirm this physical trial may initialize the robot and start')

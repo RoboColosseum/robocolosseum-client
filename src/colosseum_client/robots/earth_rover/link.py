@@ -20,8 +20,8 @@ class RoverLink(Protocol):
     ``start`` and ``close`` run on the robot worker thread.
     """
 
-    def start(self, mission_slug: str | None = None) -> None:
-        """Connect to the rover; with a mission the session is a recorded ride on it."""
+    def start(self, mission_slug: str | None = None, robocolosseum: dict | None = None) -> None:
+        """Connect to the rover; with a mission (or RoboColosseum fields) the session is a recorded ride."""
 
     def latest_frames(self) -> dict[str, tuple[np.ndarray, float]]:
         """Camera name → (RGB uint8 HxWx3, monotonic time the frame was received)."""
@@ -42,7 +42,7 @@ class SimulatedRoverLink:
     shared = False
 
     def __init__(self, cameras=(FRONT_CAMERA,), size=(512, 288), *, start=(37.0, -122.0),
-                 stale=False, stop_ok=True, telemetry=True):
+                 stale=False, stop_ok=True, telemetry=True, requires_mission=False):
         self.cameras = [camera for camera in cameras if camera in ROVER_CAMERAS]
         self.width, self.height = size
         self.stale = stale
@@ -55,24 +55,43 @@ class SimulatedRoverLink:
         self.lamp = 0
         self.started = False
         self.closed = False
+        self.mission_slug = None
+        self.robocolosseum = None
+        self.riding = False
+        self.ride_id = None
+        self.rides = 0
+        self.requires_mission = requires_mission  # behave like a backend that refuses prompt rides
         self._lock = threading.Lock()
         self._updated = time.monotonic()
         self._frame = 0
 
-    def start(self, mission_slug=None):
-        if self.started and not mission_slug:
+    def start(self, mission_slug=None, robocolosseum=None):
+        if self.started and not mission_slug and not robocolosseum:
             return  # the preview connection serves a trial without a mission
+        if robocolosseum and not mission_slug and self.requires_mission:
+            from .session import MissionRequired
+            raise MissionRequired('/sdk/start_ride', 404, 'Mission not found')
         self.started = True
         self.mission_slug = mission_slug
+        self.robocolosseum = dict(robocolosseum) if robocolosseum else None
+        self.riding = bool(mission_slug or robocolosseum)
+        if self.riding:
+            self.rides += 1
+            self.ride_id = str(1000 + self.rides)
         self._updated = time.monotonic()
 
     def set_lamp(self, on):
         self.lamp = 1 if on else 0
 
-    def end_trial(self):
+    def end_trial(self, on_ended=None):
         """Shared connection: stop, leave the mission, keep the preview open."""
         confirmed = self.stop(confirm=True)
+        riding = self.riding
         self.mission_slug = None
+        self.riding = False
+        self.ride_id = None
+        if riding and on_ended is not None:
+            on_ended()
         if not confirmed:
             raise RuntimeError('Rover stop was not confirmed')
 
@@ -110,6 +129,19 @@ class SimulatedRoverLink:
             return None
         with self._lock:
             return dict(self.state), self._stamp()
+
+    def latest_report(self):
+        """A report shaped like the rover's own (the SDK's /data fields), from the simulated state."""
+        if not self.telemetry_enabled or not self.started:
+            return None
+        with self._lock:
+            state, now = dict(self.state), time.time()
+            report = {'latitude': state['latitude'], 'longitude': state['longitude'], 'orientation': state['heading_deg'],
+                      'speed': state['speed'], 'battery': state['battery'], 'gps_signal': 30.0, 'signal_level': 5,
+                      'vibration': 0.0, 'lamp': self.lamp, 'timestamp': now,
+                      'accels': [[0.0, 0.0, 1.0, now]], 'gyros': [[0.0, 0.0, 0.0, now]], 'mags': [[30.0, 0.0, -20.0, now]],
+                      'rpms': [[state[f'rpm_{i}'] for i in range(1, 5)] + [now]]}
+        return report, self._stamp()
 
     def send(self, linear, angular):
         with self._lock:

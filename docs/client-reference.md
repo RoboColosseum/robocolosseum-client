@@ -80,8 +80,9 @@ drivers must clean up their own partially opened resources if construction fails
 
 The HTTP base URL is derived from `router_url`: `wss://host:port` becomes
 `https://host:port`, and `ws://host:port` becomes `http://host:port`. Set `api_url`
-only when the HTTP API uses a different address. For the example configuration,
-the base URL is `https://robocolosseum-api.onrender.com`.
+only when the HTTP API uses a different address. When the config has no `router_url`,
+the Client reads it from the `ROBOCOLOSSEUM_ROUTER_URL` environment variable (a `wss://`
+URL or the Router's `https://` address).
 
 Evaluation requests use the Client token and its bound institution:
 
@@ -377,8 +378,25 @@ policy_ping_interval: 20 # Local Policy WebSocket keepalive interval, seconds
 policy_ping_timeout: 60 # Pong timeout, seconds; does not change deadline_ms
 ```
 
+### Which robot ran it
+
+Set `bot` to the robot's name in the Router's robot list (Admin → Robots):
+
+```yaml
+bot: FrodoBots YAM T0
+```
+
+Every evaluation then records that robot. A name the Router does not know yet is added
+to the list, at this site, the first time it is sent; the Router refuses a name that is
+registered as another embodiment or to another site. Earth Rovers need no setting: they
+send their FrodoBots slug (`adapter_config.bot_slug` or `--bot`). Without `bot`, the
+Router links the evaluation by station (the `evaluator` label matching a robot's station)
+or to the site's only robot of that embodiment, and otherwise leaves it unlinked. The
+field is sent only when set, so older Routers keep working.
+
 Keep the existing `cameras`, `robot_type`, adapter and control settings in that same
 file. `url` remains a supported alias for `router_url`; conflicting values are rejected.
+Without either, the Client uses `ROBOCOLOSSEUM_ROUTER_URL` from the environment.
 `--track` overrides config; resume uses the saved assignment's track and metadata.
 With track and scene set, Open asks only for the instruction before setup confirmation;
 Fine-tuning asks for the task. Scoring remains interactive. Scene/evaluator are saved

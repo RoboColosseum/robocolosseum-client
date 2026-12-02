@@ -117,7 +117,8 @@ async def test_legacy_runner_does_not_fall_back_to_droid(settings):
 
 
 @pytest.mark.parametrize('name', ['g1'])
-def test_shared_example_selects_todo_robot_without_opening_hardware(tmp_path, name):
+def test_shared_example_selects_todo_robot_without_opening_hardware(tmp_path, monkeypatch, name):
+    monkeypatch.setenv('ROBOCOLOSSEUM_ROUTER_URL', 'https://router.example.com')  # the example leaves the Router to .env
     example = Path(__file__).parents[1] / 'configs' / 'robot.yaml.example'
     values = yaml.safe_load(example.read_text())
     values.update(robot_type=name, test=False, cameras={'head_image': 'camera0'})
