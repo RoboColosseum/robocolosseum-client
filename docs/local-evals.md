@@ -120,10 +120,15 @@ uv pip install --python .venv/bin/python -e '.[gui]'   # once
 
 - It defaults to the joint configs above. It starts the Policy Server (`--server-dir`,
   `--server-config`) and stops it when you press Ctrl-C, which frees the GPU.
-- **API keys…** saves the OpenAI, xAI and Anthropic keys to `local/llm-keys.env` (owner-only).
-  **Verify** checks each key with its provider, without spending tokens. The Router is offered
-  only the LLMs whose key works. If a key fails, the card turns red and names it. The Anthropic
-  key is used both for the Claude policy and to write feedback.
+- **API keys…** saves the OpenAI, xAI, Anthropic, Google Gemini (`GEMINI_API_KEY`; an older
+  `GOOGLE_API_KEY` line is still read) and Dream Labs (`DREAM_API_KEY`) keys to
+  `local/llm-keys.env` (owner-only). The Dream key is also written to `~/.dreamlabs/credentials`
+  (or `$DREAM_CREDENTIALS`), where the Policy Server's Dream SDK reads it; it is never sent per
+  trial. **Verify** checks each key with its provider by listing models, without spending tokens.
+  A key is required only when a model in the Policy Server config needs it (an LLM by its name,
+  Dream-1 by its `dreamlabs` backend). The Router is offered only the LLMs whose key works. If a
+  needed key fails, the card turns red and names it. The Anthropic key is used both for the Claude
+  policy and to write feedback.
 - **Bring CAN up** asks for your password in a system pop-up. **Both arms respond** reads each
   motor's registers without powering it.
 - **STOP POLICY** (or Esc) ends the current run at once. Even an action already on its way is held
