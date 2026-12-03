@@ -15,6 +15,7 @@ class RobotClientConfig:
     cameras: Mapping[str, str]
     llm_api_keys: Mapping[str, str] = field(default_factory=dict, repr=False)
     llm_account_logins: Mapping[str, str] = field(default_factory=dict)
+    llm_deadline_ms: Mapping[str, int] = field(default_factory=dict)
     llm_control_mode: str = "joint_pos"
     institution: str = ""
     country: str = ""
@@ -65,18 +66,23 @@ class RobotClientConfig:
     def __post_init__(self) -> None:
         if self.image_encoding == 'png' and not self.policy_server_url:
             raise ValueError('PNG policy images require a compatible local policy_server_url')
-        from .llm_credentials import resolve_keys, require_secure_policy_url
+        from .llm_credentials import (ACCOUNT_LOGINS, MODEL_PROVIDERS, resolve_keys,
+                                      require_secure_policy_url)
         keys = resolve_keys(self.llm_api_keys)
         if (not isinstance(self.llm_account_logins, Mapping)
-                or dict(self.llm_account_logins) != {'anthropic': 'claude-code'}
-                and self.llm_account_logins):
-            raise ValueError('llm_account_logins supports only anthropic: claude-code')
+                or any(ACCOUNT_LOGINS.get(p) != v for p, v in self.llm_account_logins.items())):
+            raise ValueError('llm_account_logins supports anthropic: claude-code and kiro: kiro-cli')
+        if (not isinstance(self.llm_deadline_ms, Mapping)
+                or any(p not in MODEL_PROVIDERS.values() or type(ms) is not int or ms <= 0
+                       for p, ms in self.llm_deadline_ms.items())):
+            raise ValueError('llm_deadline_ms must map an LLM provider to a positive integer')
         if set(keys) & set(self.llm_account_logins):
             raise ValueError('Choose an API key or account login for each LLM provider')
         if keys or self.llm_account_logins:
             require_secure_policy_url(self.policy_server_url)
         object.__setattr__(self, 'llm_api_keys', keys)
         object.__setattr__(self, 'llm_account_logins', dict(self.llm_account_logins))
+        object.__setattr__(self, 'llm_deadline_ms', dict(self.llm_deadline_ms))
         if self.llm_control_mode not in {'joint_pos', 'eef_delta_pose'}:
             raise ValueError('llm_control_mode must be joint_pos or eef_delta_pose')
         if self.llm_control_mode == 'eef_delta_pose' and self.robot_type != 'so101':
@@ -129,7 +135,7 @@ class RobotClientConfig:
             "institution", "country", "test", "use_local_action_contract", "scene", "evaluator", "track", "policy_server_url", "prepare_timeout",
             "robot_type", "adapter", "adapter_config", "api_url", "evaluation_dir", "recording", "roboeval_setup", "roboeval_state_hz", "skip_upload", "max_trial_steps",
             "url", "dataset_url", "dataset_token", "dataset_token_file",
-            "token", "llm_api_keys", "llm_account_logins", "llm_control_mode",
+            "token", "llm_api_keys", "llm_account_logins", "llm_deadline_ms", "llm_control_mode",
             "cameras",
             "instruction",
             "control_hz",
@@ -172,6 +178,7 @@ class RobotClientConfig:
             token=value["token"],
             llm_api_keys=value.get("llm_api_keys", {}),
             llm_account_logins=value.get("llm_account_logins", {}),
+            llm_deadline_ms=value.get("llm_deadline_ms", {}),
             llm_control_mode=value.get("llm_control_mode", "joint_pos"),
             cameras={name: str(camera_id) for name, camera_id in cameras.items()} or (
                 {'front_image' if robot_type == 'earth_rover_mini_plus' else 'head_image': 'dummy'} if value.get('test', False) else {}),

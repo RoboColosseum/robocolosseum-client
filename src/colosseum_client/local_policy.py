@@ -13,6 +13,7 @@ from websockets.asyncio.client import connect
 from .local_protocol import encode_control, decode_control
 from .timeouts import timeout
 from .diagnostics import close_resources
+from .llm_credentials import model_provider
 
 from .client import ColosseumClient, ProtocolError
 from . import colosseum_pb2 as pb
@@ -47,6 +48,7 @@ class LocalPolicyClient(ColosseumClient):
                                        parts.path.rstrip('/'), '', ''))
         self.llm_api_keys = dict(getattr(config, "llm_api_keys", {}))
         self.llm_account_logins = dict(getattr(config, "llm_account_logins", {}))
+        self.llm_deadline_ms = dict(getattr(config, "llm_deadline_ms", {}))
         self.llm_control_mode = getattr(config, "llm_control_mode", "joint_pos")
         self.native_control_mode = "joint_pos"
         self.observation_extras = ()
@@ -376,6 +378,8 @@ class LocalPolicyClient(ColosseumClient):
     async def infer(self, observation, *, deadline_ms=1000):
         self.ensure_active()
         observation.instruction = self.task['instruction']
+        if self.model.get('model_type', 'vla') == 'llm':
+            deadline_ms = self.llm_deadline_ms.get(model_provider(self.model['name']), deadline_ms)
         plan = await super().infer(observation, deadline_ms=deadline_ms)
         if plan.control_hz != self.model['control_hz']:
             raise ProtocolError('Local policy action control rate mismatch')

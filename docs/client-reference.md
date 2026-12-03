@@ -641,8 +641,21 @@ The Client sends only the configured provider API URLs in `POST /api/eval/next`.
 It sends only the providers the Router accepts there (`ROUTER_PROVIDERS` in
 `llm_credentials.py`: `openai`, `xai`, `anthropic`, `google`); the Router rejects
 any other provider or URL with 422. Google's is `https://generativelanguage.googleapis.com/v1beta`.
-An updated Router excludes all LLM policies when that list is absent. For a
-selected LLM, only its key is sent to the trusted Policy Server in the direct
+An updated Router excludes all LLM policies when that list is absent.
+
+Optional `llm_account_logins` replaces a key with a login on the Policy Server
+host: `anthropic: claude-code` (Claude Code) and `kiro: kiro-cli` (Amazon Ergo,
+model names starting with `amazon-ergo`, through the Kiro CLI). No key is sent
+for these. `kiro` is not a Router provider, so the Router never assigns Ergo;
+with the Kiro login set, offline evals draw the Policy Server's `amazon-ergo`
+entries along with its local VLAs. See the Policy Server's
+`docs/amazon-ergo.md`.
+
+Optional `llm_deadline_ms` overrides `deadline_ms` for one LLM provider's models in
+local inference, for example `kiro: 600000` for Amazon Ergo, whose CaP-X turns can
+take several minutes. Other models keep `deadline_ms`.
+
+For a selected LLM, only its key is sent to the trusted Policy Server in the direct
 Protobuf preparation. Credentials require a WSS endpoint or loopback WS through
 an SSH tunnel. The Router does not receive or persist provider keys. This flow
 currently requires `policy_server_url` (local inference mode).

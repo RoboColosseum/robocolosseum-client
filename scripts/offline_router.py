@@ -3,11 +3,13 @@
 It picks two different local policies at random from the Policy Server config, as the Router would,
 and answers the client's Router calls on this computer. Nothing is sent anywhere: the eval stays in
 evaluation_dir under an ev_offline_ ID, with the policy behind each side in offline.json. Cloud LLM
-policies are left out because they need the internet. Any Router call this stand-in does not know
+policies are left out because they need the internet, except amazon-ergo on the Policy Server
+host's Kiro login (see policies). Any Router call this stand-in does not know
 (results, video or dataset uploads) raises instead of going out.
 """
 import asyncio
 import json
+import os
 import random
 import re
 import secrets
@@ -17,6 +19,7 @@ import yaml
 
 import colosseum_client.evaluation as ev
 import colosseum_client.local_policy as lp
+from colosseum_client.llm_credentials import model_provider
 from colosseum_client.local_protocol import decode_control, encode_control
 
 PREFIX = 'ev_offline_'
@@ -31,17 +34,27 @@ def is_offline(eval_id):
 
 
 def policies(server_config, config):
-    """(name, model) for each local policy that fits this robot, model as the Router would send it."""
+    """(name, model) for each local policy that fits this robot, model as the Router would send it.
+
+    Cloud LLMs are left out, except amazon-ergo when this Client offers the Kiro login
+    (llm_account_logins: {kiro: kiro-cli}): the Router never assigns it, so offline evals are where
+    it is compared. It still needs the internet, through kiro-cli on the Policy Server host.
+    """
     raw = yaml.safe_load(Path(server_config).read_text())
+    kiro = dict(getattr(config, 'llm_account_logins', None) or {}).get('kiro') == 'kiro-cli'
     out = []
     for m in raw.get('models') or []:
-        if m.get('model_type', 'vla') != 'vla':
+        kind = m.get('model_type', 'vla')
+        if kind != 'vla' and not (kind == 'llm' and kiro and model_provider(str(m.get('name', ''))) == 'kiro'):
             continue
         # Any control_hz: each run is paced at its own model's rate.
         if m.get('action_space') != 'joint_position' or int(m.get('action_dim', 0)) != ACTION_DIMS.get(config.robot_type):
             continue
-        out.append((m['name'], {k: m[k] for k in ('url', 'revision', 'action_space', 'action_dim',
-                                                   'control_hz', 'max_horizon')} | {'subfolder': ''}))
+        model = {k: m[k] for k in ('url', 'revision', 'action_space', 'action_dim',
+                                   'control_hz', 'max_horizon')} | {'subfolder': ''}
+        if kind == 'llm':
+            model |= {'model_type': 'llm', 'name': m['name']}  # an LLM is matched by name too
+        out.append((m['name'], model))
     return out
 
 
@@ -94,7 +107,18 @@ class OfflineAPI:
         choices = policies(self.server_config, self.config)
         if len(choices) < 2:
             raise ev.NoAssignment('No pair available offline: the Policy Server config needs two local policies')
-        picked = random.sample(choices, 2)
+        # OFFLINE_POLICY=<name> puts that policy on one (random) side of every offline eval, e.g. to
+        # try a new model such as amazon-ergo against the others.
+        forced = os.environ.get('OFFLINE_POLICY', '').strip()
+        if forced:
+            mine = [c for c in choices if c[0] == forced]
+            if not mine:
+                raise ev.NoAssignment(f'OFFLINE_POLICY={forced} is not an offline policy here; '
+                                      f'choose one of: {", ".join(name for name, _ in choices)}')
+            picked = mine + random.sample([c for c in choices if c[0] != forced], 1)
+            random.shuffle(picked)
+        else:
+            picked = random.sample(choices, 2)
         eid = PREFIX + secrets.token_hex(12)
         runs = [{'id': 'run_' + secrets.token_hex(16), 'side': side, 'state': 'assigned', 'plans': 0} for side in 'AB']
         a = {'id': eid, 'robot_id': body['robot_id'], 'track': 'open',

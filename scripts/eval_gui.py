@@ -498,7 +498,7 @@ def check_keys():
         with S.lock:
             S.keys = []
             S.touch()
-        return S.set_check('keys', 'ok', 'Not needed offline: cloud LLM policies are left out.')
+        return S.set_check('keys', 'ok', 'Not needed offline: API-key LLM policies are left out.')
     S.set_check('keys', 'running', 'Checking each API key with its provider…')
     needed = llm_policies()
     rows, problems = [], []
@@ -820,12 +820,17 @@ def record_thread(form):
     # The Router assigns LLM policies to stations that offer LLM credentials, so offer them only when
     # this Policy Server serves an LLM policy; otherwise it would get a model it cannot run.
     serves_llm = llm_policies()
+    # Claude Code is offered once its login checks out. The Kiro login (amazon-ergo) belongs to the
+    # Policy Server host and is kept from the robot config; the Router never assigns it.
+    logins = {'anthropic': 'claude-code'} if CLAUDE_LOGIN[0] and serves_llm else {}
+    if serves_llm and CONFIG.llm_account_logins.get('kiro') == 'kiro-cli':
+        logins['kiro'] = 'kiro-cli'
     config = replace(CONFIG, track='open', instruction=form.get('instruction', '').strip(),
                      scene=form.get('scene', '').strip() or CONFIG.scene,
                      evaluator=form.get('evaluator', '').strip() or CONFIG.evaluator,
                      max_trial_steps=int(form.get('max_steps') or CONFIG.max_trial_steps),
                      llm_api_keys={p: KEYS[p] for p in KEY_OK if p in KEYS} if serves_llm else {},
-                     llm_account_logins={'anthropic': 'claude-code'} if CLAUDE_LOGIN[0] and serves_llm else {})
+                     llm_account_logins=logins)
     resume = form.get('resume') or None
     offline.ACTIVE = offline.is_offline(resume) if resume else OFFLINE[0]
     S.set_run(phase='starting', side=None, step=0, max_steps=config.max_trial_steps, eval_id=resume,

@@ -128,3 +128,57 @@ def test_account_login_must_not_overlap_key():
     with pytest.raises(ValueError, match='Choose an API key'):
         config(llm_api_keys={'anthropic': 'secret'},
                llm_account_logins={'anthropic': 'claude-code'})
+
+
+def test_kiro_login_runs_amazon_ergo_without_a_key_or_a_router_offer():
+    cfg = config(llm_api_keys={'xai': 'xai-secret'}, llm_account_logins={'kiro': 'kiro-cli'})
+    # The Router accepts no kiro provider, so Ergo is never offered to it.
+    assert cfg.llm_providers == ['xai'] and cfg.llm_api_urls == ['https://api.x.ai/v1']
+    prepare = {'model': {'model_type': 'llm', 'name': 'amazon-ergo-capx', 'url': 'https://kiro.dev'}}
+    actual = local_preparation(prepare, cfg.llm_api_keys, cfg.policy_server_url,
+                               account_logins=cfg.llm_account_logins)
+    assert json.loads(actual['message'])['client_options']['auth_method'] == 'kiro-cli'
+    assert 'api_key' not in actual and actual['model'] == prepare['model']
+    with pytest.raises(ValueError, match='kiro: kiro-cli'):
+        local_preparation(prepare, cfg.llm_api_keys, cfg.policy_server_url)
+    both = config(llm_account_logins={'anthropic': 'claude-code', 'kiro': 'kiro-cli'})
+    assert both.llm_providers == ['anthropic']
+    with pytest.raises(ValueError, match='kiro: kiro-cli'):
+        config(llm_account_logins={'kiro': 'claude-code'})
+    with pytest.raises(ValueError, match='llm_api_keys must map'):
+        config(llm_api_keys={'kiro': 'secret'})
+
+
+def test_llm_deadline_ms_accepts_only_known_providers_and_positive_integers():
+    assert config().llm_deadline_ms == {}
+    assert config(llm_deadline_ms={'kiro': 600000}).llm_deadline_ms == {'kiro': 600000}
+    for bad in ({'kiro': 0}, {'kiro': True}, {'kiro': '600000'}, {'unknown': 1000}, [1]):
+        with pytest.raises(ValueError, match='llm_deadline_ms'):
+            config(llm_deadline_ms=bad)
+
+
+@pytest.mark.parametrize(('model', 'expected'), [
+    ({'model_type': 'llm', 'name': 'amazon-ergo-capx'}, 600000),
+    ({'model_type': 'llm', 'name': 'claude-opus-5-5'}, 180000),
+    ({'name': 'molmoact2-so101'}, 180000),
+])
+def test_llm_deadline_ms_applies_only_to_its_provider(monkeypatch, model, expected):
+    import asyncio
+    from types import SimpleNamespace
+
+    from colosseum_client import local_policy
+
+    seen = []
+
+    async def infer(self, observation, *, deadline_ms):
+        seen.append(deadline_ms)
+        return SimpleNamespace(control_hz=10, actions=SimpleNamespace(shape=[1, 6]))
+
+    monkeypatch.setattr(local_policy.ColosseumClient, 'infer', infer)
+    client = object.__new__(local_policy.LocalPolicyClient)
+    client.ensure_active = lambda: None
+    client.task = {'instruction': 'task'}
+    client.model = dict(model, control_hz=10, max_horizon=150)
+    client.llm_deadline_ms = {'kiro': 600000}
+    asyncio.run(client.infer(SimpleNamespace(), deadline_ms=180000))
+    assert seen == [expected]
