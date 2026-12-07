@@ -26,6 +26,7 @@ policy on the Router.
 | `src/colosseum_client/adapters.py` | Select a built-in or external adapter |
 | `src/colosseum_client/robots/franka.py` | Existing Franka driver (`DroidRobot`, using DROID/R2D2) |
 | `src/colosseum_client/robots/so101.py` | SO101 LeRobot driver (see [SO101 setup](so101.md)) |
+| `src/colosseum_client/robots/bi_so101.py` | Bimanual SO101: two SO101 drivers (see [bimanual SO101 setup](bi_so101.md)) |
 | `src/colosseum_client/robots/yam.py` | Bimanual YAM I2RT driver (see [YAM setup](yam.md)) |
 | `src/colosseum_client/robots/g1.py` | G1 hardware integration TODOs |
 | `src/colosseum_client/evaluation.py` | Shared trial, observation and action loop |
@@ -69,6 +70,7 @@ real inference validation as separate milestones.
 | --- | --- |
 | `franka` | Existing DROID/R2D2 hardware driver |
 | `so101` | LeRobot Feetech driver + LeRobot cameras; [setup and behavior](so101.md) |
+| `bi_so101` | Two SO101 followers in LeRobot `bi_so_follower` order; [setup and behavior](bi_so101.md) |
 | `yam` | Bimanual I2RT + three RealSense cameras; [setup and validation limits](yam.md) |
 | `g1` | TODO template; no hardware driver |
 | `earth_rover_mini_plus` | Mobile base over the FrodoBots platform; [contract, safety and setup](earth-rover-mini-plus.md) |
@@ -80,6 +82,7 @@ at construction, before opening hardware. Their joint/action dimensions are
 deliberately unspecified: choose the actual controlled joints and policy contract.
 For YAM use `configs/robot.yam.yaml.example` and [the YAM guide](yam.md).
 For SO101 use `configs/robot.so101.yaml.example` and [the SO101 guide](so101.md).
+For two SO101 arms use `configs/robot.bi_so101.yaml.example` and [the bimanual SO101 guide](bi_so101.md).
 Other robots share `configs/robot.yaml.example`. Copy it to `configs/robot.yaml`
 and change `robot_type` to `franka`, `so101`, `yam`, `g1`, or an installed external
 robot type. Set the camera IDs and hardware settings for the selected robot.
@@ -113,7 +116,7 @@ cameras:
 
 `robot_type` is both the Router/catalog identity and the local implementation
 selector. There is no `adapter` selection field. Built-in types (`franka`, `test`,
-`so101`, `yam`, `g1`) are reserved; implement their existing driver files
+`so101`, `bi_so101`, `yam`, `g1`) are reserved; implement their existing driver files
 when adding support for those robots. Other types resolve an installed entry
 point of the same name. Duplicate entry point names are rejected.
 

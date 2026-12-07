@@ -1,0 +1,72 @@
+# Bimanual SO-ARM101: two LeRobot SO-101 followers. See docs/bi_so101.md.
+router_url: wss://robocolosseum-api.onrender.com
+# Obtain the Client token and its bound Institution from your Colosseum administrator.
+token: REPLACE_WITH_CLIENT_TOKEN
+institution: YOUR_INSTITUTION
+robot_type: bi_so101
+track: 1
+scene: REPLACE_WITH_SCENE_DESCRIPTION
+evaluator: REPLACE_WITH_EVALUATOR_NAME
+policy_server_url: ws://127.0.0.1:8000
+# Must match the control rate of the models registered for bi_so101 on the Router.
+control_hz: 30
+# Dream-1 waits on Dream Labs' cloud between chunks; allow it a long inference deadline.
+deadline_ms: 60000
+# Sent to the model and recorded at this size; cameras capture 640x480 by default.
+image_width: 640
+image_height: 480
+# The Router offers an LLM only to a Client holding a key for its provider. The
+# bi_so101 LLMs are registered with these API URLs (the Router sends the URL):
+#   claude-fable-5-2  https://api.yhlxj.ai     (relay; anthropic key)
+#   gpt-6-2-astra     https://api.yhlxj.ai/v1  (relay; openai key)
+#   gemini-4-neon     Google's official API    (google key; the Policy Server calls it through agy)
+# Use the relay's keys for the relay models, not official provider keys. Keys stay
+# on this computer and go only to your local Policy Server, never to the Router.
+# Dream-1 needs nothing here: its Dream Labs key lives on the Policy Server.
+llm_api_keys:
+  anthropic: env:YHLXJ_ANTHROPIC_KEY
+  openai: env:YHLXJ_OPENAI_KEY
+  google: env:GEMINI_API_KEY
+cameras:
+  # A numeric RealSense serial, or a V4L2 index/path. Prefer /dev/v4l/by-id/...
+  # paths for webcams: /dev/videoN indices can change across reboots.
+  head_image: TOP_CAMERA_REALSENSE_SERIAL                       # fixed scene camera
+  left_image: /dev/v4l/by-id/YOUR_LEFT_WRIST_CAMERA-video-index0
+  right_image: /dev/v4l/by-id/YOUR_RIGHT_WRIST_CAMERA-video-index0
+adapter_config:
+  # The arms as seen from behind the robot, facing the workspace.
+  left_port: /dev/serial/by-id/YOUR_LEFT_FOLLOWER_ARM
+  right_port: /dev/serial/by-id/YOUR_RIGHT_FOLLOWER_ARM
+  # LeRobot bi_so_follower calibration id (lerobot-calibrate --robot.id): the arms'
+  # calibration files are <robot_id>_left.json and <robot_id>_right.json.
+  robot_id: bimanual
+  # Optional: defaults to LeRobot's calibration directory (robots/so_follower).
+  # calibration_dir: /absolute/path/to/calibration
+  # REQUIRED five-element arrays per arm in degrees: shoulder_pan, shoulder_lift,
+  # elbow_flex, wrist_flex, wrist_roll. Commands are clamped to these ranges.
+  left_joint_low: null
+  left_joint_high: null
+  right_joint_low: null
+  right_joint_high: null
+  # Camera roles opened by the right arm's driver; every other camera opens with the left arm.
+  # right_cameras: [right_image]
+  # Optional LeRobot per-command limit in degrees from the measured position.
+  # max_relative_target: 20
+  # Optional: override type detection, e.g. {head_image: opencv}.
+  # camera_types: {}
+  # camera_width: 640
+  # camera_height: 480
+  # camera_fps: 30
+  # Optional: move to a fixed pose before a given model takes over (local inference only).
+  # Keys are the assigned model's runtime_profile, subfolder or URL; values are twelve
+  # numbers: the left arm's five joints in degrees and gripper 0-100, then the right arm's.
+  # start_poses:
+  #   some-model-profile: [0, -30, 30, 50, 0, 10, 0, -30, 30, 50, 0, 10]
+  # On shutdown, move each arm back to the pose measured at start-up before releasing torque.
+  return_to_start: true
+  # return_step_deg: 1.5
+recording: true
+skip_upload: false
+max_trial_steps: 800
+# test: true bypasses all hardware, including calibration checks.
+test: false
