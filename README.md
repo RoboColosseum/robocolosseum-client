@@ -9,8 +9,8 @@ and records and uploads evaluation results.
 Requirements: **Python 3.10 or newer**, **uv**, and **FFmpeg** for recording export.
 
 ```bash
-git clone https://github.com/frodobots-org/colosseum-client.git
-cd colosseum-client
+git clone https://github.com/RoboColosseum/robocolosseum-client.git
+cd robocolosseum-client
 ```
 
 ## 2. Getting Started
@@ -48,6 +48,7 @@ action retains its numeric record only; its image is not included in the dataset
 | --- | --- | --- |
 | [Franka](src/colosseum_client/robots/franka.py) | `franka` | Implemented |
 | [SO-ARM101](src/colosseum_client/robots/so101.py) | `so101` | [LeRobot driver and setup](docs/so101.md) |
+| [Bimanual SO-ARM101](src/colosseum_client/robots/bi_so101.py) | `bi_so101` | [LeRobot driver and setup](docs/bi_so101.md); hardware validation pending |
 | [Bimanual YAM](src/colosseum_client/robots/yam.py) | `yam` | [I2RT driver and setup](docs/yam.md); hardware validation pending |
 | [Unitree G1](src/colosseum_client/robots/g1.py) | `g1` | TODO |
 | [Earth Rover Mini+](src/colosseum_client/robots/earth_rover_mini_plus.py) | `earth_rover_mini_plus` | [FrodoBots platform link and setup](docs/earth-rover-mini-plus.md); physical validation pending |

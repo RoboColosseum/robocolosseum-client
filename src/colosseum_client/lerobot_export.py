@@ -20,6 +20,8 @@ from .navigation import ACTION_NAMES, GOAL_GPS_KEY, NAV_STATE_KEY, NAV_STATE_NAM
 # LeRobot's so101_follower feature names, so exports align with training datasets.
 SO101_NAMES = ("shoulder_pan.pos", "shoulder_lift.pos", "elbow_flex.pos",
                "wrist_flex.pos", "wrist_roll.pos", "gripper.pos")
+# LeRobot's bi_so_follower feature names: the left arm's six, then the right arm's.
+BI_SO101_NAMES = tuple(f"{side}_{name}" for side in ("left", "right") for name in SO101_NAMES)
 
 
 def _json(path, value):
@@ -131,6 +133,11 @@ def export_trial(path: Path, cameras: list[str], *, fps: int, robot_type: str,
     if robot_type == "so101" and any(
             len(row['joints']) != 5 or len(row['gripper']) != 1 or len(row['action']) != 6 for row in rows):
         raise ValueError("SO101 recording requires 5 joints, 1 gripper and 6-D actions")
+    if robot_type == "bi_so101":
+        if any(len(row['joints']) != 10 or len(row['gripper']) != 2 or len(row['action']) != 12 for row in rows):
+            raise ValueError("Bimanual SO101 recording requires 10 joints, 2 grippers and 12-D actions")
+        vectors["observation.state"] = [row['joints'][:5] + row['gripper'][:1]
+                                        + row['joints'][5:] + row['gripper'][1:] for row in rows]
     if robot_type == ROVER_TYPE:
         navigation = [(row.get("extra_state") or {}).get(NAV_STATE_KEY) for row in rows]
         if (any(row["joints"] or row["gripper"] or len(row["action"]) != 2 for row in rows)
@@ -190,6 +197,10 @@ def export_trial(path: Path, cameras: list[str], *, fps: int, robot_type: str,
         context["state_action_order"] = ",".join(SO101_NAMES)
         context["state_action_units"] = "degrees; gripper opening 0 closed, 100 open"
         context["cartesian_state_available"] = bool(cartesian[0].size)
+    if robot_type == "bi_so101":
+        context["state_action_order"] = ",".join(BI_SO101_NAMES)
+        context["state_action_units"] = "degrees; grippers opening 0 closed, 100 open"
+        context["cartesian_state_available"] = bool(cartesian[0].size)
     if robot_type == ROVER_TYPE:
         context["state_action_order"] = ",".join(NAV_STATE_NAMES) + " | action: " + ",".join(ACTION_NAMES)
         context["state_action_units"] = ("degrees (latitude, longitude, heading), m/s, percent, rpm; "
@@ -235,6 +246,8 @@ def export_trial(path: Path, cameras: list[str], *, fps: int, robot_type: str,
                          for axis in ('x', 'y', 'z', 'yaw', 'pitch', 'roll', 'gripper')]
             if robot_type == "so101" and key in {"observation.state", "action"}:
                 names = list(SO101_NAMES)
+            if robot_type == "bi_so101" and key in {"observation.state", "action"}:
+                names = list(BI_SO101_NAMES)
             if robot_type == ROVER_TYPE:
                 names = {"observation.state": list(NAV_STATE_NAMES), "action": list(ACTION_NAMES),
                          "observation.goal_gps": ["goal_latitude", "goal_longitude"]}.get(key, names)

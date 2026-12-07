@@ -12,6 +12,7 @@ from .robot_interface import Robot, RobotObservation
 ADAPTER_ENTRY_POINT_GROUP = 'colosseum_client.adapters'
 _TODO_ADAPTERS = {
     'so101': 'colosseum_client.robots.so101:SO101Robot',
+    'bi_so101': 'colosseum_client.robots.bi_so101:BiSO101Robot',
     'yam': 'colosseum_client.robots.yam:YAMRobot',
     'g1': 'colosseum_client.robots.g1:G1Robot',
     ROVER_TYPE: 'colosseum_client.robots.earth_rover_mini_plus:EarthRoverMiniPlusRobot',
@@ -67,6 +68,7 @@ def make_robot(config: RobotClientConfig, *, action_space: str = "joint_position
 REMOTE_TEST_CONTRACTS = {
     'yam': ({'action_space': 'joint_position', 'action_dim': 14}, 30),
     'so101': ({'action_space': 'joint_position', 'action_dim': 6}, 30),
+    'bi_so101': ({'action_space': 'joint_position', 'action_dim': 12}, 30),
 }
 
 
@@ -134,6 +136,11 @@ class TestRobot(Robot):
             self.joint_count = 5
             if self.control_mode == 'eef_delta_pose':
                 self.action_dim = 7
+        if self.robot_type == 'bi_so101':
+            if self.action_space_name != 'joint_position' or self.action_dim != 12:
+                raise ValueError('Synthetic bimanual SO101 requires 12-D joint_position')
+            self.joint_count = 10
+            self.gripper = np.zeros(2, dtype=np.float32)
         self.joints = np.zeros(self.joint_count, dtype=np.float32)
 
     def get_observation(self):
@@ -149,6 +156,9 @@ class TestRobot(Robot):
             if self.goal_gps is not None:
                 extra[GOAL_GPS_KEY] = self.goal_gps.copy()
             return RobotObservation(images, self.joints.copy(), self.gripper.copy(), np.zeros(0, dtype=np.float32), extra)
+        if self.robot_type == 'bi_so101':
+            # Like the real driver: two SO101 arms report no Cartesian state.
+            return RobotObservation(images, self.joints.copy(), self.gripper.copy(), np.zeros(0, dtype=np.float32))
         cartesian = self.eef_state.copy() if self.action_space_name == 'eef_abs_pose' else np.zeros(6,dtype=np.float32)
         extra = ({'eef_state': np.r_[np.zeros(6, dtype=np.float32), self.gripper].astype(np.float32),
                   'eef_quat_wxyz': np.array([1, 0, 0, 0], dtype=np.float32)}
@@ -167,6 +177,9 @@ class TestRobot(Robot):
         if self.robot_type == 'yam' and self.action_dim == 14 and self.action_space_name == 'joint_position':
             self.joints = np.r_[value[:6], value[7:13]]
             self.gripper = value[[6, 13]].copy()
+        elif self.robot_type == 'bi_so101':
+            self.joints = np.r_[value[:5], value[6:11]]
+            self.gripper = value[[5, 11]].copy()
         elif self.robot_type == 'yam' and self.action_space_name == 'eef_abs_pose':
             self.eef_state = value.copy()
             self.gripper = value[[6, 13]].copy()

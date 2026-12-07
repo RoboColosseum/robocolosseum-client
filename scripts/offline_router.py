@@ -21,7 +21,7 @@ from colosseum_client.local_protocol import decode_control, encode_control
 
 PREFIX = 'ev_offline_'
 STATE = 'offline.json'
-ACTION_DIMS = {'yam': 14, 'so101': 6}  # joint_position action size, as in evaluation.run_trial
+ACTION_DIMS = {'yam': 14, 'so101': 6, 'bi_so101': 12}  # joint_position action size, as in evaluation.run_trial
 ACTIVE = False  # set by the caller before run_evaluation: new evals (and their API) go offline
 RealEvalAPI = ev.EvalAPI
 
