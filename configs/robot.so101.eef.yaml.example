@@ -13,6 +13,8 @@ llm_control_mode: eef_delta_pose
 llm_api_keys:
   openai: env:OPENAI_API_KEY
   xai: env:XAI_API_KEY
+  alibaba: env:DASHSCOPE_API_KEY  # Qwen (Alibaba Model Studio)
+  moonshot: env:MOONSHOT_API_KEY  # Kimi (Moonshot AI)
 # Optional alternative to an Anthropic API key. Log in with the official Claude
 # CLI on the Policy Server host; do not set llm_api_keys.anthropic as well.
 llm_account_logins:

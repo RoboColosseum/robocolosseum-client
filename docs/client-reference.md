@@ -632,15 +632,22 @@ and readiness. The verification server still simulates model preparation and inf
 
 ## Cloud LLM keys
 
-Optional `llm_api_keys` maps `openai`, `xai`, `anthropic`, and `google` to direct
-key strings or `env:VARIABLE` references. The assigned model's name prefix picks
-the key: `gpt-`, `grok-`, `claude-`, or `gemini-`. Empty/unset references do not
+Optional `llm_api_keys` maps `openai`, `xai`, `anthropic`, `google`, `alibaba`
+(Qwen, Alibaba Model Studio) and `moonshot` (Kimi, Moonshot AI) to direct key
+strings or `env:VARIABLE` references. The assigned model's name prefix picks the
+key: `gpt-`, `grok-`, `claude-`, `gemini-`, `qwen` or `kimi-`. Model Studio and
+Moonshot keys belong to one region; a China-region key also needs the China
+endpoint set on the Policy Server (`api_base_url`). Empty/unset references do not
 enable a provider. Do not configure `llm_access_token`; it is not used.
 
 The Client sends only the configured provider API URLs in `POST /api/eval/next`.
 It sends only the providers the Router accepts there (`ROUTER_PROVIDERS` in
-`llm_credentials.py`: `openai`, `xai`, `anthropic`, `google`); the Router rejects
-any other provider or URL with 422. Google's is `https://generativelanguage.googleapis.com/v1beta`.
+`llm_credentials.py`: `openai`, `xai`, `anthropic`, `google`, `alibaba`, `moonshot`);
+the Router rejects any other provider or URL with 422. Google's is
+`https://generativelanguage.googleapis.com/v1beta`, Alibaba's
+`https://dashscope-intl.aliyuncs.com/compatible-mode/v1` and Moonshot's
+`https://api.moonshot.ai/v1`. A Router older than 9 Dec 2026 refuses `alibaba` and
+`moonshot`, so update the Router before configuring those keys.
 An updated Router excludes all LLM policies when that list is absent. For a
 selected LLM, only its key is sent to the trusted Policy Server in the direct
 Protobuf preparation. Credentials require a WSS endpoint or loopback WS through
