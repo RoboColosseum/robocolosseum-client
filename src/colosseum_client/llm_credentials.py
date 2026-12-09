@@ -10,13 +10,18 @@ API_URLS = {
     'xai': 'https://api.x.ai/v1',
     'anthropic': 'https://api.anthropic.com/v1',
     'google': 'https://generativelanguage.googleapis.com/v1beta',
+    # Qwen (Alibaba Model Studio) and Kimi (Moonshot AI): international endpoints. A China-region
+    # key works only on the China endpoint, which the Policy Server selects (api_base_url).
+    'alibaba': 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+    'moonshot': 'https://api.moonshot.ai/v1',
 }
 # Assigned model name prefix -> the provider whose key that model uses.
-MODEL_PROVIDERS = {'gpt-': 'openai', 'grok-': 'xai', 'claude-': 'anthropic', 'gemini-': 'google'}
+MODEL_PROVIDERS = {'gpt-': 'openai', 'grok-': 'xai', 'claude-': 'anthropic', 'gemini-': 'google',
+                   'qwen': 'alibaba', 'kimi-': 'moonshot'}
 # Providers the Router's POST /api/eval/next accepts in llm_providers, each with its API_URLS
-# entry in llm_api_urls (its schema, checked 2026-11-23). The Router rejects the whole request
+# entry in llm_api_urls (its schema, checked 2026-12-09). The Router rejects the whole request
 # with 422 if either list holds anything else, so a provider missing here is never offered.
-ROUTER_PROVIDERS = ('openai', 'xai', 'anthropic', 'google')
+ROUTER_PROVIDERS = ('openai', 'xai', 'anthropic', 'google', 'alibaba', 'moonshot')
 
 
 def model_provider(name):
@@ -27,7 +32,8 @@ def model_provider(name):
 
 def resolve_keys(value):
     if not isinstance(value, Mapping) or set(value) - API_URLS.keys():
-        raise ValueError('llm_api_keys must map openai, xai, anthropic, or google to a key or env:VARIABLE')
+        raise ValueError('llm_api_keys must map openai, xai, anthropic, google, alibaba, or moonshot '
+                         'to a key or env:VARIABLE')
     result = {}
     for provider, key in value.items():
         if not isinstance(key, str):
