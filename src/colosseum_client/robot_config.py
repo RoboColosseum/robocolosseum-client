@@ -53,9 +53,10 @@ class RobotClientConfig:
     @property
     def llm_providers(self):
         """Providers offered to the Router: only those its /next accepts (see ROUTER_PROVIDERS)."""
-        from .llm_credentials import ROUTER_PROVIDERS
-        return [p for p in dict.fromkeys([*self.llm_api_keys, *self.llm_account_logins])
-                if p in ROUTER_PROVIDERS]
+        from .llm_credentials import OPENROUTER_PROVIDERS, ROUTER_PROVIDERS
+        offered = [p for name in [*self.llm_api_keys, *self.llm_account_logins]
+                   for p in (OPENROUTER_PROVIDERS if name == 'openrouter' else (name,))]
+        return [p for p in dict.fromkeys(offered) if p in ROUTER_PROVIDERS]
 
     @property
     def llm_api_urls(self):

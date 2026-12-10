@@ -640,6 +640,11 @@ Moonshot keys belong to one region; a China-region key also needs the China
 endpoint set on the Policy Server (`api_base_url`). Empty/unset references do not
 enable a provider. Do not configure `llm_access_token`; it is not used.
 
+An optional `openrouter` key runs Qwen and Kimi through OpenRouter instead, on a
+Policy Server whose Qwen and Kimi models set `llm_endpoint: openrouter`. The
+Router has no OpenRouter provider, so the key is offered as `alibaba` and
+`moonshot`. An `alibaba` or `moonshot` key, when configured, comes first.
+
 The Client sends only the configured provider API URLs in `POST /api/eval/next`.
 It sends only the providers the Router accepts there (`ROUTER_PROVIDERS` in
 `llm_credentials.py`: `openai`, `xai`, `anthropic`, `google`, `alibaba`, `moonshot`);
