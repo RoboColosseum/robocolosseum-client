@@ -442,7 +442,8 @@ def check_router():
 
 # provider -> (label, variable in the keys file)
 PROVIDERS = {'openai': ('OpenAI · GPT', 'OPENAI_API_KEY'), 'xai': ('xAI · Grok', 'XAI_API_KEY'),
-             'anthropic': ('Anthropic · Claude', 'ANTHROPIC_API_KEY')}
+             'anthropic': ('Anthropic · Claude', 'ANTHROPIC_API_KEY'),
+             'openrouter': ('OpenRouter (optional)', 'OPENROUTER_API_KEY')}
 KEYS = {}        # provider -> key, loaded from --llm-keys
 KEY_OK = set()   # providers whose key passed the last verification
 CLAUDE_LOGIN = [False]  # Claude runs on the Claude Code login (no Anthropic key saved) and it works
@@ -471,7 +472,8 @@ def verify_key(provider, key):
             except anthropic.APIStatusError as e:
                 return False, f'error {e.status_code}'
             return True, 'works'
-        url = {'openai': 'https://api.openai.com/v1/models', 'xai': 'https://api.x.ai/v1/models'}[provider]
+        url = {'openai': 'https://api.openai.com/v1/models', 'xai': 'https://api.x.ai/v1/models',
+               'openrouter': 'https://openrouter.ai/api/v1/key'}[provider]
         r = httpx.get(url, headers={'Authorization': f'Bearer {key}'}, timeout=20)
     except httpx.HTTPError:
         return False, 'could not reach the provider'
@@ -505,6 +507,10 @@ def check_keys():
     CLAUDE_LOGIN[0] = False
     for provider, (label, _) in PROVIDERS.items():
         key = KEYS.get(provider, '')
+        if not key and provider == 'openrouter':  # optional: never required
+            KEY_OK.discard(provider)
+            rows.append({'provider': provider, 'label': label, 'ok': True, 'msg': 'optional, not set', 'source': ''})
+            continue
         if not key and not needed and provider != 'anthropic':
             continue  # no LLM policy to serve; only Claude matters, for the review feedback
         ok, msg = verify_key(provider, key) if key else (False, 'missing')

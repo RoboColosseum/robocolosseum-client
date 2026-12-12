@@ -18,6 +18,9 @@ API_URLS = {
 # Assigned model name prefix -> the provider whose key that model uses.
 MODEL_PROVIDERS = {'gpt-': 'openai', 'grok-': 'xai', 'claude-': 'anthropic', 'gemini-': 'google',
                    'qwen': 'alibaba', 'kimi-': 'moonshot'}
+# Optional openrouter key: Qwen and Kimi through OpenRouter (Policy Server llm_endpoint: openrouter).
+# The Router has no openrouter provider, so it is offered as these; their own key comes first.
+OPENROUTER_PROVIDERS = ('alibaba', 'moonshot')
 # Providers the Router's POST /api/eval/next accepts in llm_providers, each with its API_URLS
 # entry in llm_api_urls (its schema, checked 2026-12-09). The Router rejects the whole request
 # with 422 if either list holds anything else, so a provider missing here is never offered.
@@ -31,9 +34,9 @@ def model_provider(name):
 
 
 def resolve_keys(value):
-    if not isinstance(value, Mapping) or set(value) - API_URLS.keys():
+    if not isinstance(value, Mapping) or set(value) - {*API_URLS, 'openrouter'}:
         raise ValueError('llm_api_keys must map openai, xai, anthropic, google, alibaba, or moonshot '
-                         'to a key or env:VARIABLE')
+                         '(or openrouter) to a key or env:VARIABLE')
     result = {}
     for provider, key in value.items():
         if not isinstance(key, str):
@@ -68,7 +71,7 @@ def local_preparation(preparation, keys, policy_url, *, account_logins=None,
     if provider == 'anthropic' and logins.get('anthropic') == 'claude-code':
         options['auth_method'] = 'claude-code'
         return {**preparation, 'message': json.dumps({'client_options': options})}
-    key = keys.get(provider)
+    key = keys.get(provider) or (keys.get('openrouter') if provider in OPENROUTER_PROVIDERS else None)
     account = (account_logins or {}).get(provider)
     if account == 'claude-code' and provider == 'anthropic':
         return {**preparation, 'llm_auth': 'claude-code'}
