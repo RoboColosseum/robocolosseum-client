@@ -10,13 +10,17 @@ API_URLS = {
     'xai': 'https://api.x.ai/v1',
     'anthropic': 'https://api.anthropic.com/v1',
     'google': 'https://generativelanguage.googleapis.com/v1beta',
+    # The Router's label for its Qwen deployments. Only declared to the Router: never called,
+    # because Qwen runs on our own vLLM server (self_hosted_qwen).
+    'alibaba': 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
 }
 # Assigned model name prefix -> the provider whose key that model uses.
-MODEL_PROVIDERS = {'gpt-': 'openai', 'grok-': 'xai', 'claude-': 'anthropic', 'gemini-': 'google'}
+MODEL_PROVIDERS = {'gpt-': 'openai', 'grok-': 'xai', 'claude-': 'anthropic', 'gemini-': 'google',
+                   'qwen': 'alibaba'}
 # Providers the Router's POST /api/eval/next accepts in llm_providers, each with its API_URLS
 # entry in llm_api_urls (its schema, checked 2026-11-23). The Router rejects the whole request
 # with 422 if either list holds anything else, so a provider missing here is never offered.
-ROUTER_PROVIDERS = ('openai', 'xai', 'anthropic', 'google')
+ROUTER_PROVIDERS = ('openai', 'xai', 'anthropic', 'google', 'alibaba')
 
 
 def model_provider(name):
@@ -59,6 +63,8 @@ def local_preparation(preparation, keys, policy_url, *, account_logins=None,
     provider = model_provider(model.get('name', ''))
     logins = account_logins or {}
     options = {'use_local_action_contract': True} if use_local_action_contract else {}
+    if provider == 'alibaba':  # Qwen runs on our own server (Policy Server api_base_url): no key
+        return {**preparation, 'message': json.dumps({'client_options': options})} if options else preparation
     if provider == 'anthropic' and logins.get('anthropic') == 'claude-code':
         options['auth_method'] = 'claude-code'
         return {**preparation, 'message': json.dumps({'client_options': options})}

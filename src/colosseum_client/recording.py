@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import queue
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shutil
 import subprocess
@@ -108,6 +109,9 @@ class TrialRecorder:
         self._queue = queue.Queue(maxsize=queue_size)
         self._error = None
         self._closed = False
+        # One PNG writer per camera: a single thread manages ~27 fps for three 640x480 cameras,
+        # below the 30 Hz control rate, so long continuous chunks overflowed the queue.
+        self._pool = ThreadPoolExecutor(max(1, len(cameras)), thread_name_prefix='colosseum-png')
         self._worker = threading.Thread(target=self._write_loop, name='colosseum-recording')
         self._worker.start()
 
@@ -149,10 +153,12 @@ class TrialRecorder:
         self.frames += 1
 
     def _write_frame(self, images, record):
-        for camera, pixels in images.items():
+        def save(camera, pixels):
             folder = self.path / camera
             folder.mkdir(exist_ok=True)
             Image.fromarray(pixels).save(folder / f"{record['frame']:06d}.png", compress_level=0)
+        for future in [self._pool.submit(save, *item) for item in images.items()]:
+            future.result()
         with (self.path / 'frames.jsonl').open('a') as output:
             output.write(json.dumps(record) + '\n')
 
@@ -180,6 +186,7 @@ class TrialRecorder:
             self._closed = True
             self._queue.put(None)
             self._worker.join()
+            self._pool.shutdown()
             (self.path / 'recording-status.json').write_text(json.dumps({
                 'complete': self._error is None, 'frames': self.frames,
                 'written_frames': self.written_frames, 'queue_peak': self.queue_peak,

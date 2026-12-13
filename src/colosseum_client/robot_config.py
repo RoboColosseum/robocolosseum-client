@@ -15,6 +15,7 @@ class RobotClientConfig:
     cameras: Mapping[str, str]
     llm_api_keys: Mapping[str, str] = field(default_factory=dict, repr=False)
     llm_account_logins: Mapping[str, str] = field(default_factory=dict)
+    self_hosted_qwen: bool = False  # offer the Router's Qwen deployments, served by our own vLLM
     llm_control_mode: str = "joint_pos"
     institution: str = ""
     country: str = ""
@@ -54,7 +55,8 @@ class RobotClientConfig:
     def llm_providers(self):
         """Providers offered to the Router: only those its /next accepts (see ROUTER_PROVIDERS)."""
         from .llm_credentials import ROUTER_PROVIDERS
-        return [p for p in dict.fromkeys([*self.llm_api_keys, *self.llm_account_logins])
+        return [p for p in dict.fromkeys([*self.llm_api_keys, *self.llm_account_logins,
+                                          *(['alibaba'] if self.self_hosted_qwen else [])])
                 if p in ROUTER_PROVIDERS]
 
     @property
@@ -116,6 +118,8 @@ class RobotClientConfig:
         value["track"] = {1: "open", 2: "fine-tuning"}.get(raw_track, raw_track)
         if value.get("policy_server_url") is None:
             value["policy_server_url"] = ""
+        if type(value.get("self_hosted_qwen", False)) is not bool:
+            raise ValueError("self_hosted_qwen must be true or false")
         if type(value.get("test", False)) is not bool:
             raise ValueError("test must be true or false")
         if type(value.get("use_local_action_contract", False)) is not bool:
@@ -129,7 +133,7 @@ class RobotClientConfig:
             "institution", "country", "test", "use_local_action_contract", "scene", "evaluator", "track", "policy_server_url", "prepare_timeout",
             "robot_type", "adapter", "adapter_config", "api_url", "evaluation_dir", "recording", "roboeval_setup", "roboeval_state_hz", "skip_upload", "max_trial_steps",
             "url", "dataset_url", "dataset_token", "dataset_token_file",
-            "token", "llm_api_keys", "llm_account_logins", "llm_control_mode",
+            "token", "llm_api_keys", "llm_account_logins", "self_hosted_qwen", "llm_control_mode",
             "cameras",
             "instruction",
             "control_hz",
@@ -172,6 +176,7 @@ class RobotClientConfig:
             token=value["token"],
             llm_api_keys=value.get("llm_api_keys", {}),
             llm_account_logins=value.get("llm_account_logins", {}),
+            self_hosted_qwen=value.get("self_hosted_qwen", False),
             llm_control_mode=value.get("llm_control_mode", "joint_pos"),
             cameras={name: str(camera_id) for name, camera_id in cameras.items()} or (
                 {'front_image' if robot_type == 'earth_rover_mini_plus' else 'head_image': 'dummy'} if value.get('test', False) else {}),
