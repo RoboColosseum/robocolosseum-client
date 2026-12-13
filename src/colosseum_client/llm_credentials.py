@@ -68,8 +68,6 @@ def local_preparation(preparation, keys, policy_url, *, account_logins=None,
     provider = model_provider(model.get('name', ''))
     logins = account_logins or {}
     options = {'use_local_action_contract': True} if use_local_action_contract else {}
-    if provider == 'alibaba':  # Qwen runs on our own server (Policy Server api_base_url): no key
-        return {**preparation, 'message': json.dumps({'client_options': options})} if options else preparation
     if provider == 'anthropic' and logins.get('anthropic') == 'claude-code':
         options['auth_method'] = 'claude-code'
         return {**preparation, 'message': json.dumps({'client_options': options})}
