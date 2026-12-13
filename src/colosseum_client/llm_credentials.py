@@ -17,10 +17,12 @@ API_URLS = {
 }
 # Assigned model name prefix -> the provider whose key that model uses.
 MODEL_PROVIDERS = {'gpt-': 'openai', 'grok-': 'xai', 'claude-': 'anthropic', 'gemini-': 'google',
-                   'qwen': 'alibaba', 'kimi-': 'moonshot'}
+                   'qwen': 'alibaba', 'kimi-': 'moonshot',
+                   # DeepSeek runs only through OpenRouter (Policy Server): it has no key of its own.
+                   'deepseek-': 'deepseek'}
 # Optional openrouter key: Qwen and Kimi through OpenRouter (Policy Server llm_endpoint: openrouter).
 # The Router has no openrouter provider, so it is offered as these; their own key comes first.
-OPENROUTER_PROVIDERS = ('alibaba', 'moonshot')
+OPENROUTER_PROVIDERS = ('alibaba', 'moonshot', 'deepseek')
 # Providers the Router's POST /api/eval/next accepts in llm_providers, each with its API_URLS
 # entry in llm_api_urls (its schema, checked 2026-12-09). The Router rejects the whole request
 # with 422 if either list holds anything else, so a provider missing here is never offered.
