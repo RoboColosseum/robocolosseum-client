@@ -68,9 +68,11 @@ def test_yaml_loading(tmp_path, monkeypatch):
     assert RobotClientConfig.from_yaml(path).llm_api_keys == {'xai': 'secret'}
 
 @pytest.mark.parametrize('name,provider', [('gpt-6-astra','openai'), ('grok-4.7','xai'), ('claude-opus-5-5','anthropic'),
-                                           ('gemini-4-hydrogen','google')])
+                                           ('gemini-4-hydrogen','google'), ('qwen4-max','alibaba'),
+                                           ('kimi-k3.1-pro','moonshot')])
 def test_shared_relay_selects_key_by_model_name(name, provider):
-    keys = {'openai':'gpt-secret', 'xai':'grok-secret', 'anthropic':'claude-secret', 'google':'gemini-secret'}
+    keys = {'openai':'gpt-secret', 'xai':'grok-secret', 'anthropic':'claude-secret', 'google':'gemini-secret',
+            'alibaba':'qwen-secret', 'moonshot':'kimi-secret'}
     prepare = {'model': {'model_type':'llm', 'name':name, 'url':'https://api.yhlxj.ai/v1'}}
     actual = local_preparation(prepare, keys, 'ws://localhost:8000')
     assert actual['api_key'] == keys[provider]
@@ -128,3 +130,17 @@ def test_account_login_must_not_overlap_key():
     with pytest.raises(ValueError, match='Choose an API key'):
         config(llm_api_keys={'anthropic': 'secret'},
                llm_account_logins={'anthropic': 'claude-code'})
+
+
+def test_qwen_and_kimi_keys_are_offered_to_the_router(monkeypatch):
+    monkeypatch.setenv('TEST_DASHSCOPE_KEY', 'qwen-secret')
+    cfg = config(llm_api_keys={'alibaba': 'env:TEST_DASHSCOPE_KEY', 'moonshot': 'kimi-secret'})
+    assert cfg.llm_providers == ['alibaba', 'moonshot']
+    assert cfg.llm_api_urls == ['https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+                                'https://api.moonshot.ai/v1']
+    assert 'secret' not in repr(cfg)
+
+
+def test_unknown_provider_is_refused():
+    with pytest.raises(ValueError, match='alibaba, or moonshot'):
+        config(llm_api_keys={'deepseek': 'secret'})

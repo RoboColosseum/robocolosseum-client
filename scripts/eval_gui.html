@@ -421,7 +421,7 @@ $('#offBtn').onclick=()=>{const on=!ST.offline;
 function openKeys(){
   // Every provider, with its last check when there was one (the check skips keys no policy needs).
   const seen=Object.fromEntries((ST&&ST.keys||[]).map(k=>[k.provider,k]));
-  const rows=[['openai','OpenAI · GPT'],['xai','xAI · Grok'],['anthropic','Anthropic · Claude'],['google','Google · Gemini'],['dream','Dream Labs · Dream-1']]
+  const rows=[['openai','OpenAI · GPT'],['xai','xAI · Grok'],['anthropic','Anthropic · Claude'],['google','Google · Gemini'],['dream','Dream Labs · Dream-1'],['openrouter','OpenRouter (optional)']]
     .map(([provider,label])=>seen[provider]||{provider,label});
   $('#keyInputs').innerHTML=rows.map(k=>{const login=k.source=='Claude Code login';
     return `<label for="key-${k.provider}">${esc(k.label)} ${k.source?`<span style="text-transform:none;font-weight:400">· ${login?'using the Claude Code login':'key saved'}${k.ok?' ✓':''}</span>`:''}</label>

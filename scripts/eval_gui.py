@@ -477,12 +477,13 @@ def check_router():
 PROVIDERS = {'openai': ('OpenAI · GPT', 'OPENAI_API_KEY'), 'xai': ('xAI · Grok', 'XAI_API_KEY'),
              'anthropic': ('Anthropic · Claude', 'ANTHROPIC_API_KEY'),
              'google': ('Google · Gemini', 'GEMINI_API_KEY'),
-             'dream': ('Dream Labs · Dream-1', 'DREAM_API_KEY')}
+             'dream': ('Dream Labs · Dream-1', 'DREAM_API_KEY'),
+             'openrouter': ('OpenRouter (optional)', 'OPENROUTER_API_KEY')}
 # Older names still read from the keys file (the Gemini key used to be saved as GOOGLE_API_KEY).
 KEY_ALIASES = {'GEMINI_API_KEY': ('GOOGLE_API_KEY',)}
 # Keys the Client hands to the Policy Server per trial (llm_api_keys). The Dream key is not one: the
 # Policy Server's Dream SDK reads it itself, from DREAM_API_KEY or ~/.dreamlabs/credentials.
-LLM_PROVIDERS = ('openai', 'xai', 'anthropic', 'google')
+LLM_PROVIDERS = ('openai', 'xai', 'anthropic', 'google', 'openrouter')
 DREAM_CREDENTIALS = Path.home() / '.dreamlabs/credentials'
 KEYS = {}        # provider -> key, loaded from --llm-keys
 KEY_OK = set()   # providers whose key passed the last verification
@@ -590,7 +591,8 @@ def verify_key(provider, key):
             except anthropic.APIStatusError as e:
                 return False, f'error {e.status_code}'
             return True, 'works'
-        url = {'openai': 'https://api.openai.com/v1/models', 'xai': 'https://api.x.ai/v1/models'}[provider]
+        url = {'openai': 'https://api.openai.com/v1/models', 'xai': 'https://api.x.ai/v1/models',
+               'openrouter': 'https://openrouter.ai/api/v1/key'}[provider]
         r = httpx.get(url, headers={'Authorization': f'Bearer {key}'}, timeout=20)
     except httpx.HTTPError:
         return False, 'could not reach the provider'
@@ -626,6 +628,10 @@ def check_keys():
     CLAUDE_LOGIN[0] = False
     for provider, (label, _) in PROVIDERS.items():
         key = KEYS.get(provider, '')
+        if not key and provider == 'openrouter':  # optional: never required
+            KEY_OK.discard(provider)
+            rows.append({'provider': provider, 'label': label, 'ok': True, 'msg': 'optional, not set', 'source': ''})
+            continue
         if not key and provider not in required and provider != 'anthropic':
             continue  # no policy here needs it; Claude always matters, for the review feedback
         ok, msg = verify_key(provider, key) if key else (False, 'missing')
