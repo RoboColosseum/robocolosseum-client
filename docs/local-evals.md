@@ -379,3 +379,27 @@ depth only when the Policy Server asks for it (see
 The Eval Station command does not change. The first step of a CaP-X run waits
 while SAM3 loads. The arms are not collision-checked against each other, so
 keep the emergency stop within reach.
+
+## Agent harness models
+
+The Router can assign robot agent harnesses that the Policy Server runs
+locally (see the Policy Server's `docs/harnesses.md`). Their names end in the
+harness: `claude-fable-5-2-show-harness`, `-uni-agent` and `-amp1-basic` on YAM
+(14 joint values) and SO-101 (6), and `claude-fable-5-2-orah` on SO-101 only.
+Each is registered with `url: https://api.anthropic.com/v1`,
+`revision: harness-bench-3f04a1e`, `action_space: joint_position`,
+`control_hz: 30` and `max_horizon: 150`, and the Policy Server config must
+list the same values.
+
+When the Router assigns one, the Client:
+
+- sends the Anthropic API key from `llm_api_keys`. A harness calls the Claude
+  API itself, so a Claude Code login (`llm_account_logins`) cannot run it: the
+  trial stops before the robot moves if no key is set;
+- waits up to 600000 ms for each plan, whatever `deadline_ms` says, because a
+  harness may think for minutes before a move;
+- expects joint control, even when an SO-101 config sets
+  `llm_control_mode: eef_delta_pose`.
+
+The Eval Station command does not change. Keep the emergency stop within reach:
+a harness plans its own motions.

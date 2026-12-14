@@ -13,6 +13,7 @@ from websockets.asyncio.client import connect
 from .local_protocol import encode_control, decode_control
 from .timeouts import timeout
 from .diagnostics import close_resources
+from .llm_credentials import HARNESS_DEADLINE_MS, is_harness_model
 
 from .client import ColosseumClient, ProtocolError
 from . import colosseum_pb2 as pb
@@ -138,9 +139,11 @@ class LocalPolicyClient(ColosseumClient):
                     raise ProtocolError('Local model revision/profile mismatch')
                 mode = ready.get('control_mode', 'joint_pos')
                 internal_dim = ready.get('internal_action_dim', self.model['action_dim'])
-                capx = str(self.model.get('name', '')).endswith('-capx')
+                # CaP-X and the agent harnesses always command joints, whatever llm_control_mode says.
+                joint_only = (str(self.model.get('name', '')).endswith('-capx')
+                              or is_harness_model(self.model.get('name')))
                 expected_mode = (self.llm_control_mode
-                                 if self.model.get('model_type') == 'llm' and not capx else 'joint_pos')
+                                 if self.model.get('model_type') == 'llm' and not joint_only else 'joint_pos')
                 if mode == 'eef_abs_pose' and self.use_local_action_contract:
                     # YAM EE: the effective model in ready.message carries the action space.
                     expected_mode = mode
@@ -376,6 +379,8 @@ class LocalPolicyClient(ColosseumClient):
     async def infer(self, observation, *, deadline_ms=1000):
         self.ensure_active()
         observation.instruction = self.task['instruction']
+        if is_harness_model(self.model.get('name')) and deadline_ms < HARNESS_DEADLINE_MS:
+            deadline_ms = HARNESS_DEADLINE_MS  # a harness may think for minutes before it moves
         plan = await super().infer(observation, deadline_ms=deadline_ms)
         if plan.control_hz != self.model['control_hz']:
             raise ProtocolError('Local policy action control rate mismatch')
