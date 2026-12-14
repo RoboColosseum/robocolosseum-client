@@ -14,17 +14,19 @@ API_URLS = {
     # key works only on the China endpoint, which the Policy Server selects (api_base_url).
     'alibaba': 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
     'moonshot': 'https://api.moonshot.ai/v1',
+    # OpenRouter: DeepSeek runs only here, pinned to DeepSeek's own servers (Policy Server llm_endpoint: openrouter).
+    'openrouter': 'https://openrouter.ai/api/v1',
 }
 # Assigned model name prefix -> the provider whose key that model uses.
 MODEL_PROVIDERS = {'gpt-': 'openai', 'grok-': 'xai', 'claude-': 'anthropic', 'gemini-': 'google',
-                   'qwen': 'alibaba', 'kimi-': 'moonshot'}
-# Optional openrouter key: Qwen and Kimi through OpenRouter (Policy Server llm_endpoint: openrouter).
-# The Router has no openrouter provider, so it is offered as these; their own key comes first.
-OPENROUTER_PROVIDERS = ('alibaba', 'moonshot')
+                   'qwen': 'alibaba', 'kimi-': 'moonshot', 'deepseek-': 'openrouter'}
+# Optional openrouter key: DeepSeek, and Qwen and Kimi through OpenRouter (Policy Server llm_endpoint:
+# openrouter). It is offered to the Router as all of these; an alibaba or moonshot key comes first.
+OPENROUTER_PROVIDERS = ('openrouter', 'alibaba', 'moonshot')
 # Providers the Router's POST /api/eval/next accepts in llm_providers, each with its API_URLS
 # entry in llm_api_urls (its schema, checked 2026-12-09). The Router rejects the whole request
 # with 422 if either list holds anything else, so a provider missing here is never offered.
-ROUTER_PROVIDERS = ('openai', 'xai', 'anthropic', 'google', 'alibaba', 'moonshot')
+ROUTER_PROVIDERS = ('openai', 'xai', 'anthropic', 'google', 'alibaba', 'moonshot', 'openrouter')
 
 
 def model_provider(name):
@@ -34,9 +36,9 @@ def model_provider(name):
 
 
 def resolve_keys(value):
-    if not isinstance(value, Mapping) or set(value) - {*API_URLS, 'openrouter'}:
-        raise ValueError('llm_api_keys must map openai, xai, anthropic, google, alibaba, or moonshot '
-                         '(or openrouter) to a key or env:VARIABLE')
+    if not isinstance(value, Mapping) or set(value) - API_URLS.keys():
+        raise ValueError('llm_api_keys must map openai, xai, anthropic, google, alibaba, moonshot, or openrouter '
+                         'to a key or env:VARIABLE')
     result = {}
     for provider, key in value.items():
         if not isinstance(key, str):
