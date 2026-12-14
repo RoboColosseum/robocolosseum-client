@@ -142,5 +142,38 @@ def test_qwen_and_kimi_keys_are_offered_to_the_router(monkeypatch):
 
 
 def test_unknown_provider_is_refused():
-    with pytest.raises(ValueError, match='alibaba, or moonshot'):
+    # DeepSeek has no direct key: it runs only through OpenRouter.
+    with pytest.raises(ValueError, match='moonshot, or openrouter'):
         config(llm_api_keys={'deepseek': 'secret'})
+
+
+def test_openrouter_key_is_offered_for_deepseek_qwen_and_kimi():
+    cfg = config(llm_api_keys={'openrouter': 'sk-or-secret'})
+    assert cfg.llm_providers == ['openrouter', 'alibaba', 'moonshot']
+    assert cfg.llm_api_urls == ['https://openrouter.ai/api/v1',
+                                'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+                                'https://api.moonshot.ai/v1']
+    assert 'secret' not in repr(cfg)
+    # Every provider at once: the Router's /next takes up to 7 of each.
+    every = config(llm_api_keys={p: 'secret' for p in ('openai', 'xai', 'anthropic', 'google', 'alibaba',
+                                                        'moonshot', 'openrouter')})
+    assert len(every.llm_providers) == len(every.llm_api_urls) == 7
+
+
+def test_deepseek_uses_only_the_openrouter_key():
+    prepare = {'model': {'model_type': 'llm', 'name': 'deepseek-v4.1-flash-1017',
+                         'url': 'https://openrouter.ai/api/v1'}}
+    actual = local_preparation(prepare, {'moonshot': 'kimi-secret', 'openrouter': 'sk-or-secret'},
+                               'ws://localhost:8000')
+    assert actual['api_key'] == 'sk-or-secret'
+    with pytest.raises(ValueError, match='no matching'):
+        local_preparation(prepare, {'openai': 'gpt-secret', 'alibaba': 'qwen-secret', 'moonshot': 'kimi-secret'},
+                          'ws://localhost:8000')
+
+
+def test_direct_qwen_key_comes_before_openrouter():
+    prepare = {'model': {'model_type': 'llm', 'name': 'qwen4-35b-a3b',
+                         'url': 'https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1'}}
+    both = {'alibaba': 'qwen-secret', 'openrouter': 'sk-or-secret'}
+    assert local_preparation(prepare, both, 'ws://localhost:8000')['api_key'] == 'qwen-secret'
+    assert local_preparation(prepare, {'openrouter': 'sk-or-secret'}, 'ws://localhost:8000')['api_key'] == 'sk-or-secret'
