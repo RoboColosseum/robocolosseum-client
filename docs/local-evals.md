@@ -311,12 +311,12 @@ Before the first Gemini trial:
 In the EE setup, the LLMs send end-effector targets through Inspect Robots, and
 the Client converts them to joint commands with IK. VLAs are unchanged.
 
-1. Install Inspect YAM EE control in the Client:
+1. Install Inspect YAM EE control in the Client. It needs a Python 3.11 or newer `.venv`:
    ```bash
    cd ~/colosseum-client
    uv pip install --python .venv/bin/python \
-     'inspect-robots @ git+https://github.com/supernoooo/inspect-robots.git@0865dcac2f38dfdd0a4768a68bf4146ef394b69f' \
-     'inspect-robots-yam-eef @ git+https://github.com/supernoooo/inspect-robots.git@0865dcac2f38dfdd0a4768a68bf4146ef394b69f#subdirectory=plugins/inspect-robots-yam-eef'
+     'inspect-robots @ git+https://github.com/supernoooo/inspect-robots.git@be4fab290fd5ec44be3930246bce6d8359a18cf0' \
+     'inspect-robots-yam-eef @ git+https://github.com/supernoooo/inspect-robots.git@be4fab290fd5ec44be3930246bce6d8359a18cf0#subdirectory=plugins/inspect-robots-yam-eef'
    ```
 2. Create `configs/robot.yam-eef-llm.yaml` from `configs/robot.yam-eef-llm.yaml.example`
    and keep its `inspect_eef` bounds. Create `configs/local-runtime-yam-local.yaml`
