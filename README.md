@@ -42,6 +42,26 @@ when upload is skipped. Videos, Parquet, metadata and `frames.jsonl` remain for
 upload retries. Failed exports retain PNGs. The final observation without an
 action retains its numeric record only; its image is not included in the dataset.
 
+### Open Track with local and remote policies
+
+If your router supports mixed assignments, start the station's usual local
+Policy Server and keep its `policy_server_url` and provider settings in the
+Client YAML. Use JPEG or raw images. Run the updated Client with
+
+```bash
+.venv/bin/colosseum-robot configs/robot.yaml --mixed-open
+```
+
+The router chooses two eligible policies for the same robot. Either side
+can run locally or through a connected remote worker. This flag does not
+force any particular opponent. Remote workers must be idle at selection and
+available at their turn. If a worker goes offline before matching, keep the
+evaluation folder and use `--resume EVALUATION_ID` with the same config
+when it returns. Resolve an unfinished assignment before starting another.
+
+Without the flag, a configured `policy_server_url` still selects local
+inference and an empty one selects remote inference.
+
 ## Supported robots
 
 | Robot | `robot_type` | Status |

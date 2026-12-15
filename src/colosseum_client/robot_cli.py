@@ -13,6 +13,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run a Colosseum robot evaluation")
     parser.add_argument("config", nargs="?", default="configs/robot.yaml")
     parser.add_argument("--track", choices=["open", "fine-tuning"])
+    parser.add_argument("--mixed-open", action="store_true",
+                        help="Use one Open Track pool of local and connected remote policies")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--resume", help="Resume an assigned evaluation or pending upload/result")
     group.add_argument("--abort", help="Report an interrupted evaluation")
@@ -32,6 +34,8 @@ def main() -> None:
     parser.add_argument('--checkpoint', type=int, metavar='N',
                         help='Earth Rover: which mission checkpoint is the destination (default: the last)')
     args = parser.parse_args()
+    if args.mixed_open and (args.track == 'fine-tuning' or args.inference_only or args.abort):
+        parser.error('--mixed-open requires Open Track evaluation mode')
     config = RobotClientConfig.from_yaml(args.config)
     overrides = {name: getattr(args, name) for name in ('instruction', 'scene', 'evaluator', 'country')
                  if getattr(args, name) is not None}
@@ -61,7 +65,7 @@ def main() -> None:
     if not args.inference_only:
         from .evaluation import run_evaluation
         try:
-            run_evaluation(config, track=args.track, resume=args.resume, abort=args.abort,
+            run_evaluation(config, track=args.track, resume=args.resume, abort=args.abort, mixed_open=args.mixed_open,
                            execute_action=not args.no_execute_action)
         except KeyboardInterrupt:
             pass

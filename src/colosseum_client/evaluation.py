@@ -360,6 +360,27 @@ def optional_event(path, assignment_id, run_id, kind, **details):
             print(f'Cannot persist event error report: {report_error}', flush=True)
 
 
+def validate_mixed_config(config):
+    if not config.policy_server_url:
+        raise ValueError('--mixed-open requires the station’s local policy_server_url')
+    if not config.test and config.robot_type not in {'franka', 'yam', 'so101', 'bi_so101'}:
+        raise ValueError('Mixed inference requires a robot with local policy support')
+    if config.image_encoding == 'png':
+        raise ValueError('Use jpeg or raw for mixed inference. PNG is local only.')
+
+
+def run_mode(assignment, run):
+    """Old assignments specify one path. Never guess a missing side of a mixed pair."""
+    mode = assignment.get('inference_mode', 'remote')
+    if mode == 'mixed':
+        if assignment.get('track') != 'open':
+            raise ValueError('Mixed inference requires Open Track')
+        mode = run.get('inference_mode')
+    if mode not in ('local', 'remote'):
+        raise ValueError('Invalid or missing inference mode for assigned run')
+    return mode
+
+
 async def run_trial(config, assignment, run, path, api, *, robot_factory=make_robot,
                     execute_action=True, confirm_live=None):
     # ZeroRPC/gevent connections must be created and used on the same OS thread.
@@ -396,7 +417,7 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                 roboeval.recorder.setup.validate_cameras(config.cameras)
             except Exception as error:
                 roboeval.fail(error)
-        local_mode = assignment.get('inference_mode', 'remote') == 'local'
+        local_mode = run_mode(assignment, run) == 'local'
         if local_mode:
             if not config.test and config.robot_type not in {'franka', 'yam', 'so101', 'bi_so101'}:
                 raise ValueError('Local Policy evaluation currently supports robot_type: '
@@ -830,7 +851,12 @@ def prompt_task_difficulty():
             print(str(exc))
 
 
-def run_evaluation(config, *, track=None, resume=None, abort=None, execute_action=True):
+def run_evaluation(config, *, track=None, resume=None, abort=None, execute_action=True, mixed_open=False):
+    if mixed_open:
+        if track not in (None, 'open') or abort:
+            raise ValueError('--mixed-open requires Open Track')
+        track = 'open'
+        validate_mixed_config(config)
     track = track or config.track or None
     if config.robot_type == ROVER_TYPE and not (resume or abort):
         config = rover_bot(config)
@@ -875,6 +901,8 @@ def run_evaluation(config, *, track=None, resume=None, abort=None, execute_actio
                     raise ValueError('instruction cannot be empty')
                 scene = config.scene or (ask('Scene / setup: ').strip() if track == 'open' else '')
                 mode = 'local' if config.policy_server_url else 'remote'
+                if mixed_open:
+                    mode = 'mixed'
                 request = {'robot_id': config.robot_type, 'track': track,
                     'instruction': instruction, 'scene': scene, 'evaluator': config.evaluator, 'institution': config.institution.strip(),
                     **({'country': config.country.strip().upper()} if config.country.strip() else {}),
@@ -893,6 +921,16 @@ def run_evaluation(config, *, track=None, resume=None, abort=None, execute_actio
                 raise ValueError('Assignment recording flag differs from config; restore the original setting to resume')
             if bool(assignment.get('test', False)) != config.test:
                 raise ValueError('Assignment test flag differs from config; finish or abort before switching')
+            if assignment.get('inference_mode') == 'mixed':
+                validate_mixed_config(config)
+                # Validate both paths before either trial, including on resume.
+                if [r.get('side') for r in assignment['runs']] != ['A', 'B']:
+                    raise ValueError('Expected two ordered Open Track trials')
+                for run in assignment['runs']:
+                    run_mode(assignment, run)
+                mixed_open = True
+            elif mixed_open:
+                raise ValueError('Router did not return a mixed-pool assignment')
             if assignment.get('inference_mode', 'remote') == 'local' and not config.policy_server_url:
                 raise ValueError('This assignment requires policy_server_url in the config')
             folder = root / assignment['id']
@@ -919,12 +957,15 @@ def run_evaluation(config, *, track=None, resume=None, abort=None, execute_actio
                     ask(f"\n{run['side']}: restore the scene to its initial setup, then press Enter to start.",
                         options=[('', 'Start trial')])
                     options = {'execute_action': execute_action}
-                    if assignment.get('inference_mode', 'remote') == 'local' and not config.test:
+                    if run_mode(assignment, run) == 'local' and not config.test:
                         def confirm_live(model, prepared_task):
-                            print(
-                                f"Prepared model: {model['url']}@{model['revision']} "
-                                f"({model['action_space']})."
-                            )
+                            if mixed_open:
+                                print(f"Prepared trial {run['side']} ({model['action_space']}).")
+                            else:
+                                print(
+                                    f"Prepared model: {model['url']}@{model['revision']} "
+                                    f"({model['action_space']})."
+                                )
                             print(
                                 f"Maximum control steps: "
                                 f"{prepared_task.get('max_steps', task.get('max_steps'))}."
