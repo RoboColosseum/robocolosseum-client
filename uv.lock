@@ -684,7 +684,7 @@ wheels = [
 
 [[package]]
 name = "colosseum-client"
-version = "0.1.0"
+version = "1.0.1"
 source = { editable = "." }
 dependencies = [
     { name = "async-timeout", marker = "python_full_version < '3.11'" },
