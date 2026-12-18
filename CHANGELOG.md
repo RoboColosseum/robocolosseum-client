@@ -6,7 +6,7 @@ All notable changes are listed here. See `VERSIONING.md` for the versioning rule
 
 ### Added
 - YAM: optional `adapter_config.start_poses` moves both arms to a fixed pose before a given model takes over.
-- Local inference: when the Policy Server asks for `history` (Optimist on YAM), each request also carries the last 1.5 s of arm states and camera frames. It is not recorded. Release together with the matching Policy Server.
+- Local inference: when the Policy Server asks for `history` (Optimist on YAM), the Client waits until the arms are still before each request, which also carries the last 1.5 s of arm states and camera frames. All frames go as JPEG. It is not recorded. Release together with the matching Policy Server.
 
 ### Impact on stations
 - None, unless `start_poses` is set or the assigned model asks for history.

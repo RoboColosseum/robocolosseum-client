@@ -102,6 +102,28 @@ def add_history(message: pb.Observation, past, jpeg_quality: int = 85) -> None:
                                 width=rgb.shape[1], height=rgb.shape[0], data=_jpeg(rgb, jpeg_quality))
 
 
+async def wait_until_still(observe, current, history):
+    """Return the observation to request with, once the arms stand still.
+
+    Optimist's own client does this before every request: slower than 0.05 rad/s for 6
+    ticks in a row, or 2 s at most. Ticks in which the arms still move join the history.
+    """
+    still = 0
+    for _ in range(60):
+        started = time.monotonic()
+        await asyncio.sleep(1 / 30)
+        previous, current = current, await observe()
+        speed = np.abs(current.joints - previous.joints).max() / (time.monotonic() - started)
+        if speed > .05:
+            history.append(previous)
+            still = 0
+        else:
+            still += 1
+            if still == 6:
+                break
+    return current
+
+
 def action_chunk(plan: pb.ActionPlan, *, control_step: int, expected_dim: int = 8) -> np.ndarray:
     actions = tensor_to_numpy(plan.actions)
     if actions.ndim == 1:

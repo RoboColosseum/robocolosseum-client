@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 
 import numpy as np
@@ -8,7 +9,7 @@ import pytest
 
 from colosseum_client import ProtocolError, RobotObservation
 from colosseum_client import colosseum_pb2 as pb
-from colosseum_client.robot_runner import action_chunk, add_history, protobuf_observation
+from colosseum_client.robot_runner import action_chunk, add_history, protobuf_observation, wait_until_still
 from colosseum_client.tensors import tensor_from_numpy, tensor_to_numpy
 
 
@@ -88,3 +89,21 @@ def test_add_history_sends_every_state_and_sixteen_frames_per_camera():
     for lag in lags:
         image = np.asarray(Image.open(io.BytesIO(frames[f'head_image_history_{lag}'].data)))
         assert image.shape == (4, 6, 3) and abs(int(image[0, 0, 0]) - max(0, 40 - lag)) <= 2
+
+
+@pytest.mark.parametrize('moving, reads', [(3, 9), (100, 60)])
+def test_wait_until_still_needs_six_slow_ticks_or_two_seconds(monkeypatch, moving, reads):
+    clock = [0.]
+    async def sleep(seconds): clock[0] += seconds
+    monkeypatch.setattr('colosseum_client.robot_runner.asyncio.sleep', sleep)
+    monkeypatch.setattr('colosseum_client.robot_runner.time.monotonic', lambda: clock[0])
+    def observation(tick):  # 0.3 rad/s, then still
+        return RobotObservation({}, np.full(12, min(tick, moving) * .01, np.float32), np.zeros(2, np.float32),
+                                np.empty(0, np.float32))
+    ticks = iter(range(1, 200))
+    async def observe(): return observation(next(ticks))
+    history = []
+    current = asyncio.run(wait_until_still(observe, observation(0), history))
+    assert next(ticks) == reads + 1
+    assert current.joints[0] == pytest.approx(min(reads, moving) * .01)
+    assert [round(float(o.joints[0]) * 100) for o in history] == list(range(min(reads, moving)))

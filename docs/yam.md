@@ -178,12 +178,15 @@ a given model takes over. Keys are matched against the assigned model's
 The ramp is linear in joint space, at most 0.15 rad/s like the return to zero, is
 **not collision-checked**, and stops on Ctrl-C. It applies to local inference with
 action execution enabled. Optimist needs it: joint zero is an IK singularity for
-that model. It changes the evaluation conditions, so record it in `scene`.
+that model. The example config has its own YAM home pose. It changes the evaluation conditions, so record it in `scene`.
 
 A Policy Server can ask for `history` (Optimist does). Each request after the first
 then also carries the previous 45 control steps: all joint and gripper readings,
-and 16 JPEG frames per camera at `jpeg_quality`. History is never recorded. Uploads
-get larger, so raise `deadline_ms` if the model is remote.
+and 16 frames per camera. For such a model every frame, the current ones too, is sent
+as JPEG at `jpeg_quality` whatever `image_encoding` says; use 90 for Optimist. Before each request the Client
+also waits until the arms are still (below 0.05 rad/s for 6 ticks, at most 2 s), as
+Optimist's own client does. History is never recorded. Uploads
+get larger, and Optimist may need up to 21 samples, so set `deadline_ms: 120000`.
 
 ## Normal-finish move to zero
 

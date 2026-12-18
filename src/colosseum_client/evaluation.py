@@ -32,7 +32,7 @@ from .recording import TrialRecorder, OptionalRecording
 from .task_annotations import difficulty, exported_difficulties, set_difficulty
 from .http_diagnostics import log_http_error
 from .navigation import ROVER_TYPE
-from .robot_runner import HISTORY_STEPS, action_chunk, add_history, protobuf_observation
+from .robot_runner import HISTORY_STEPS, action_chunk, add_history, protobuf_observation, wait_until_still
 
 
 def api_url(config):
@@ -562,12 +562,18 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                 current = await robot_call(read_observation, robot, step, 'step_start')
                 captured_at = time.monotonic()
                 if actions is None or chunk_index >= len(actions):
-                    encoding = config.image_encoding
-                    if encoding == 'png' and local_mode:
+                    if history is not None:
+                        current = await wait_until_still(
+                            partial(robot_call, read_observation, robot, step, 'step_start'), current, history)
+                        captured_at = time.monotonic()
+                    # Seventeen frames per camera: a model that asks for history gets them all as JPEG.
+                    encoding = config.image_encoding if history is None else 'jpeg'
+                    if local_mode and (encoding == 'png' or history is not None):
                         # Native PNG compression releases the GIL; don't block the
                         # asyncio stop/heartbeat handling during image preparation.
                         observation = await asyncio.to_thread(protobuf_observation, current,
-                            instruction=task['instruction'], control_step=step, image_encoding=encoding)
+                            instruction=task['instruction'], control_step=step, image_encoding=encoding,
+                            jpeg_quality=config.jpeg_quality)
                     else:
                         observation = protobuf_observation(current, instruction=task['instruction'], control_step=step, image_encoding='raw' if local_mode else config.image_encoding, jpeg_quality=config.jpeg_quality)
                     if history:

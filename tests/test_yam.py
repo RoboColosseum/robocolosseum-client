@@ -938,7 +938,7 @@ async def test_zero_ramp_cancellation_stops_commands(hardware, monkeypatch):
     robot.close()
 
 
-POSE = [0, 1.05, 1.05, -.52, 0, 0, 1] * 2
+POSE = [0, 1.134464, 1.396263, -1.570796, 0, 0, 1] * 2
 
 
 def test_start_pose_is_a_slow_ramp_for_the_configured_model_only(hardware, monkeypatch):

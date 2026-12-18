@@ -42,8 +42,9 @@ adapter_config:
   # Keys are the assigned model's runtime_profile, subfolder or URL; values are left six
   # joints (rad), left gripper, right six joints, right gripper (0 closed, 1 open). The
   # move is not collision-checked: confirm the path from joint zero on your rig first.
+  # The example is Optimist's own YAM home pose with the grippers open.
   # start_poses:
-  #   https://huggingface.co/CMU-AIRe/Optimist: [0, 1.05, 1.05, -0.52, 0, 0, 1, 0, 1.05, 1.05, -0.52, 0, 0, 1]
+  #   https://huggingface.co/CMU-AIRe/Optimist: [0, 1.134464, 1.396263, -1.570796, 0, 0, 1, 0, 1.134464, 1.396263, -1.570796, 0, 0, 1]
   # RealSense role whose aligned depth is streamed when a CaP-X model asks for it
   # (Policy Server capx_camera); only sent to the Policy Server, never recorded.
   # depth_camera: head_image
