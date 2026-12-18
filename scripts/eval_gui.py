@@ -446,7 +446,7 @@ PROVIDERS = {'openai': ('OpenAI · GPT', 'OPENAI_API_KEY'), 'xai': ('xAI · Grok
              'openrouter': ('OpenRouter (optional)', 'OPENROUTER_API_KEY')}
 KEYS = {}        # provider -> key, loaded from --llm-keys
 KEY_OK = set()   # providers whose key passed the last verification
-CLAUDE_LOGIN = [False]  # Claude runs on the Claude Code login (no Anthropic key saved) and it works
+CLAUDE_LOGIN = [False]  # no Anthropic key saved, and the Claude Code login works for feedback
 
 
 def llm_policies():
@@ -483,7 +483,7 @@ def verify_key(provider, key):
 
 
 def claude_login():
-    """Claude Code login (Claude subscription) used for Claude when no Anthropic API key is saved."""
+    """Claude Code login, used to write review feedback when no Anthropic API key is saved."""
     try:
         out = subprocess.run([claude_cli(), 'auth', 'status', '--text'], capture_output=True, text=True,
                              timeout=30, env={**os.environ, **CLAUDE_ENV})
@@ -530,7 +530,8 @@ def check_keys():
     if not needed:
         return S.set_check('keys', 'ok', 'Not needed by these policies (no cloud LLM). Claude writes the review '
                                          'feedback' + ('.' if not problems else ' once a key or login works.'))
-    S.set_check('keys', 'ok', 'All keys work' + (' (Claude via the Claude Code login)' if CLAUDE_LOGIN[0] else ''))
+    S.set_check('keys', 'ok', 'All keys work' + (' (the Claude Code login writes feedback; Claude policies need an '
+                                                 'Anthropic API key)' if CLAUDE_LOGIN[0] else ''))
 
 
 def save_keys(new):
@@ -831,7 +832,7 @@ def record_thread(form):
                      evaluator=form.get('evaluator', '').strip() or CONFIG.evaluator,
                      max_trial_steps=int(form.get('max_steps') or CONFIG.max_trial_steps),
                      llm_api_keys={p: KEYS[p] for p in KEY_OK if p in KEYS} if serves_llm else {},
-                     llm_account_logins={'anthropic': 'claude-code'} if CLAUDE_LOGIN[0] and serves_llm else {})
+                     llm_account_logins={})
     resume = form.get('resume') or None
     offline.ACTIVE = offline.is_offline(resume) if resume else OFFLINE[0]
     S.set_run(phase='starting', side=None, step=0, max_steps=config.max_trial_steps, eval_id=resume,
