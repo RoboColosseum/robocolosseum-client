@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import io
+
 import numpy as np
+from PIL import Image
 import pytest
 
 from colosseum_client import ProtocolError, RobotObservation
 from colosseum_client import colosseum_pb2 as pb
-from colosseum_client.robot_runner import action_chunk, protobuf_observation
+from colosseum_client.robot_runner import action_chunk, add_history, protobuf_observation
 from colosseum_client.tensors import tensor_from_numpy, tensor_to_numpy
 
 
@@ -68,3 +71,20 @@ def test_extra_state_and_done_plans():
     plan.actions.CopyFrom(tensor_from_numpy(np.array([[0.1, 0.0]], dtype=np.float32)))
     with pytest.raises(ProtocolError, match="done"):
         action_chunk(plan, control_step=4, expected_dim=2)
+
+
+def test_add_history_sends_every_state_and_sixteen_frames_per_camera():
+    def observation(step):
+        return RobotObservation({'head_image': np.full((4, 6, 3), step, np.uint8)}, np.full(12, step, np.float32),
+                                np.full(2, step / 100, np.float32), np.empty(0, np.float32))
+    message = pb.Observation()
+    add_history(message, [observation(step) for step in range(40)])  # 5 steps short of 1.5 s
+    states = tensor_to_numpy(message.state['history_joint_position'])
+    assert states.shape == (45, 12) and tensor_to_numpy(message.state['history_gripper_position']).shape == (45, 2)
+    assert states[:, 0].tolist() == [0] * 5 + list(range(40))
+    frames = {sensor.sensor_id: sensor for sensor in message.sensors}
+    lags = [45, 42, 39, 37, 34, 31, 28, 25, 23, 20, 17, 14, 11, 8, 6, 3]
+    assert list(frames) == [f'head_image_history_{lag}' for lag in lags]
+    for lag in lags:
+        image = np.asarray(Image.open(io.BytesIO(frames[f'head_image_history_{lag}'].data)))
+        assert image.shape == (4, 6, 3) and abs(int(image[0, 0, 0]) - max(0, 40 - lag)) <= 2

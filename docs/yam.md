@@ -170,6 +170,21 @@ other arm and cameras are still closed. This does not make blocked native SDK
 calls cancellable. **I2RT close releases motor torque; it does not hold
 against gravity. Support/park the arms appropriately before shutdown.**
 
+## Start pose and history for a given model
+
+Optional `start_poses` in `adapter_config` moves both arms to a fixed pose before
+a given model takes over. Keys are matched against the assigned model's
+`runtime_profile`, `subfolder` or `url`; other models start where the arms are.
+The ramp is linear in joint space, at most 0.15 rad/s like the return to zero, is
+**not collision-checked**, and stops on Ctrl-C. It applies to local inference with
+action execution enabled. Optimist needs it: joint zero is an IK singularity for
+that model. It changes the evaluation conditions, so record it in `scene`.
+
+A Policy Server can ask for `history` (Optimist does). Each request after the first
+then also carries the previous 45 control steps: all joint and gripper readings,
+and 16 JPEG frames per camera at `jpeg_quality`. History is never recorded. Uploads
+get larger, so raise `deadline_ms` if the model is remote.
+
 ## Normal-finish move to zero
 
 Normal executed YAM trials always return the arm joints to zero. No config

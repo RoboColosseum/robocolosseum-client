@@ -1,12 +1,14 @@
 """Interactive Open/Fine-tuning evaluation with durable upload/result recovery."""
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 import os
 from urllib.parse import quote
@@ -30,7 +32,7 @@ from .recording import TrialRecorder, OptionalRecording
 from .task_annotations import difficulty, exported_difficulties, set_difficulty
 from .http_diagnostics import log_http_error
 from .navigation import ROVER_TYPE
-from .robot_runner import action_chunk, protobuf_observation
+from .robot_runner import HISTORY_STEPS, action_chunk, add_history, protobuf_observation
 
 
 def api_url(config):
@@ -482,7 +484,9 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                 # Optional driver hook: a rig may start some models from their own home pose.
                 prepare = getattr(robot, 'prepare_for_model', None)
                 if prepare is not None and execute_action and not config.test:
-                    start_pose = await robot_call(prepare, client.model)
+                    # An async hook moves one tick per robot call, so a stop takes effect mid-move.
+                    start_pose = (await prepare(client.model, robot_call) if inspect.iscoroutinefunction(prepare)
+                                  else await robot_call(prepare, client.model))
                     if start_pose:
                         print(f'Moved to the start pose configured for {start_pose}.', flush=True)
             if config.test and local_mode:
@@ -534,6 +538,8 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
             actions = None
             chunk_index = 0
             plan_done = False
+            # Only sent to a local Policy Server that asks for it; never recorded.
+            history = deque(maxlen=HISTORY_STEPS) if 'history' in getattr(client, 'observation_extras', ()) else None
             # Mobile bases run against a wall clock; arms keep their step limit unless the task sets one.
             navigation = task.get('navigation') or {}
             timeout_s = navigation.get('timeout_s', 300 if robot.action_space_name == 'base_velocity' else None)
@@ -564,6 +570,8 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                             instruction=task['instruction'], control_step=step, image_encoding=encoding)
                     else:
                         observation = protobuf_observation(current, instruction=task['instruction'], control_step=step, image_encoding='raw' if local_mode else config.image_encoding, jpeg_quality=config.jpeg_quality)
+                    if history:
+                        await asyncio.to_thread(add_history, observation, history, config.jpeg_quality)
                     request_at = time.monotonic()
                     provenance = (roboeval.call(getattr(robot, 'roboeval_observation_timing', lambda: {}))
                                   if roboeval is not None else {}) or {}
@@ -627,6 +635,8 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                                          action_executed_monotonic_s=executed_at)
                         else:
                             recorder.add(current, action, captured_at=captured_at)
+                if history is not None:
+                    history.append(current)
                 chunk_index += 1
                 step += 1
                 if plan_done:

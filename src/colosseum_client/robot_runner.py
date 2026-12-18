@@ -80,6 +80,28 @@ def protobuf_observation(
     return message
 
 
+# 1.5 s at 30 Hz: every arm state, and 16 evenly spaced frames per camera.
+HISTORY_STEPS = 45
+HISTORY_FRAME_LAGS = tuple(int(n * HISTORY_STEPS / 16 + .5) for n in range(16, 0, -1))
+
+
+def add_history(message: pb.Observation, past, jpeg_quality: int = 85) -> None:
+    """Add the last 1.5 s to an observation, for a Policy Server that asks for history.
+
+    ``past`` holds one observation per executed control step, oldest first. States go
+    out as (45, n) tensors, frames as JPEG sensors ``<camera>_history_<steps ago>``.
+    Time is counted in control steps because the arms hold still while a request is
+    pending. The first observation stands in for steps before the trial started.
+    """
+    past = [past[0]] * (HISTORY_STEPS - len(past)) + list(past)
+    message.state["history_joint_position"].CopyFrom(tensor_from_numpy(np.stack([o.joints for o in past])))
+    message.state["history_gripper_position"].CopyFrom(tensor_from_numpy(np.stack([o.gripper for o in past])))
+    for lag in HISTORY_FRAME_LAGS:
+        for name, rgb in past[-lag].images.items():
+            message.sensors.add(sensor_id=f"{name}_history_{lag}", encoding=pb.JPEG,
+                                width=rgb.shape[1], height=rgb.shape[0], data=_jpeg(rgb, jpeg_quality))
+
+
 def action_chunk(plan: pb.ActionPlan, *, control_step: int, expected_dim: int = 8) -> np.ndarray:
     actions = tensor_to_numpy(plan.actions)
     if actions.ndim == 1:

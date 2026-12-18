@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import replace
 import json
 import sys
@@ -935,3 +936,33 @@ async def test_zero_ramp_cancellation_stops_commands(hardware, monkeypatch):
         await robot.finish_trial(call)
     assert all(len(arm.commands) == 1 for arm in robot.arms)
     robot.close()
+
+
+POSE = [0, 1.05, 1.05, -.52, 0, 0, 1] * 2
+
+
+def test_start_pose_is_a_slow_ramp_for_the_configured_model_only(hardware, monkeypatch):
+    async def sleep(seconds): pass
+    async def robot_call(function, *args): return function(*args)
+    monkeypatch.setattr(yam.asyncio, 'sleep', sleep)
+    cfg = config()
+    cfg.adapter_config['start_poses'] = {'https://huggingface.co/CMU-AIRe/Optimist': POSE}
+    robot = yam.YAMRobot(cfg)
+    arms = robot.arms
+    assert asyncio.run(robot.prepare_for_model({'url': 'https://huggingface.co/x/y'}, robot_call)) is None
+    assert not arms[0].commands
+    model = {'url': 'https://huggingface.co/CMU-AIRe/Optimist', 'subfolder': ''}
+    assert asyncio.run(robot.prepare_for_model(model, robot_call)) == model['url']
+    sent = np.c_[arms[0].commands, arms[1].commands]
+    np.testing.assert_allclose(sent[-1], POSE, atol=1e-9)
+    steps = np.abs(np.diff(np.vstack([np.r_[arms[0].position, arms[1].position], sent]), axis=0))
+    assert steps[:, [*range(6), *range(7, 13)]].max() <= .15 / 30 + 1e-9 and steps[:, [6, 13]].max() <= .01 + 1e-9
+
+
+@pytest.mark.parametrize('pose', [POSE[:13], [9] * 14, [0] * 13 + [2]])
+def test_invalid_start_pose_opens_nothing(hardware, pose):
+    cfg = config()
+    cfg.adapter_config['start_poses'] = {'model': pose}
+    with pytest.raises(ValueError, match="start_poses\\['model'\\]"):
+        yam.YAMRobot(cfg)
+    assert hardware == []
