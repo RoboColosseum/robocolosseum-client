@@ -79,6 +79,10 @@ def validate_uploaded_extension(root):
     marker_path = root / 'meta/colosseum.json'
     extension = root / 'meta/roboeval'
     marker = _read(marker_path) if marker_path.is_file() else {}
+    if marker.get('package_format') == 'franka-30hz-physical-v2':
+        from .franka_continuous_export import validate_export
+        validate_export(root, marker.get('run_id'))
+        return
     if 'training_layout' in marker:
         from .training_delivery import validate_delivery
         validate_delivery(root)

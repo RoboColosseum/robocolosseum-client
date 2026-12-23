@@ -51,7 +51,8 @@ from .dataset_guard import locked_export
 @locked_export
 def export_trial(path: Path, cameras: list[str], *, fps: int, robot_type: str,
                  task: str, metadata: dict, continuous_training_fps: int = 100,
-                 export_destination: Path | None = None, omit_auxiliary_columns: bool = False, training_delivery: bool = False) -> Path:
+                 export_destination: Path | None = None, omit_auxiliary_columns: bool = False,
+                 training_delivery: bool = False, video_encoder=None) -> Path:
     """Write atomically; retries reuse only a matching, complete export.
 
     Dataset timestamps index control steps at nominal FPS. The original irregular
@@ -311,6 +312,21 @@ def export_trial(path: Path, cameras: list[str], *, fps: int, robot_type: str,
                 video.parent.mkdir(parents=True)
                 width, height = continuous['metadata']['source_resolution']
                 stats[key] = encode_aligned_video(path, continuous['frames'][camera], video, fps)
+                features[key] = {"dtype": "video", "shape": [height, width, 3],
+                    "names": ["height", "width", "channels"],
+                    "info": {"video.height": height, "video.width": width, "video.codec": "h264",
+                             "video.pix_fmt": "yuv420p", "video.fps": fps, "video.channels": 3,
+                             "video.is_depth_map": False, "has_audio": False}}
+                episode.update({f"videos/{key}/chunk_index": 0, f"videos/{key}/file_index": 0,
+                                f"videos/{key}/from_timestamp": 0.,
+                                f"videos/{key}/to_timestamp": count / fps})
+                continue
+            if video_encoder is not None:
+                video = staging / f"videos/{key}/chunk-000/file-000.mp4"
+                video.parent.mkdir(parents=True)
+                encoded = video_encoder(camera, video)
+                width, height = encoded["width"], encoded["height"]
+                stats[key] = encoded["stats"]
                 features[key] = {"dtype": "video", "shape": [height, width, 3],
                     "names": ["height", "width", "channels"],
                     "info": {"video.height": height, "video.width": width, "video.codec": "h264",

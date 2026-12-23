@@ -23,6 +23,7 @@ class RobotObservation:
     gripper: np.ndarray
     cartesian_position: np.ndarray
     extra_state: Mapping[str, np.ndarray] = field(default_factory=dict)
+    telemetry: Mapping[str, object] = field(default_factory=dict)
 
 
 class Robot(ABC):
