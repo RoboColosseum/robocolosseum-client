@@ -395,10 +395,11 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
         roboeval = None
         robot = None
         episode_ended = False
+        yam_roboeval_enabled = bool(getattr(config, 'roboeval_setup', '')) and config.robot_type == 'yam'
         def event(kind, **details):
-            if getattr(config, 'roboeval_setup', ''):
+            if yam_roboeval_enabled:
                 return optional_event(path, assignment['id'], run['id'], kind, **details)
-        if getattr(config, 'roboeval_setup', ''):
+        if yam_roboeval_enabled:
             from .roboeval_sdk import require_feedback_capabilities
             require_feedback_capabilities(continuous=bool(config.roboeval_state_hz))
             roboeval = OptionalRecording(path)
@@ -528,6 +529,14 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                     roboeval.call(save, context_path, context)
 
             print('Trial started. Press Enter to finish, or Ctrl-C to interrupt.')
+            smoother = None
+            joint_target_limiter = None
+            if local_mode and not config.test and config.robot_type == 'franka':
+                from .lingbot_smoothing import make_lingbot_smoother
+                smoother = make_lingbot_smoother(client.model)
+                if config.adapter_config.get('g05_motion_guard'):
+                    from .g05_motion_guard import G05MotionGuard
+                    joint_target_limiter = G05MotionGuard()
             print('Recording enabled: frames are written by a background worker.' if recorder is not None
                   else 'Recording disabled.', flush=True)
             print(f'Action execution: {"enabled" if execute_action else "disabled"}.', flush=True)
@@ -595,12 +604,23 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                         await robot_call(begin_chunk)
                     print(f'Received action chunk at step {step}: {len(actions)} actions (execution {"enabled" if execute_action else "skipped"}).', flush=True)
                 action = actions[chunk_index]
+                if smoother is not None:
+                    smoother.observe(current.joints)
+                    action, _ = smoother.shape(action, now=time.monotonic())
                 if roboeval is not None:
                     roboeval.select(plan.plan_id, chunk_index, step)
                 eef_mode = local_mode and native_mode == 'eef_delta_pose'
                 if local_mode:
                     await client.before_action(step)
-                sent = await execute_robot_action_async(robot, action, step, robot_call, execute_action)
+                if joint_target_limiter is not None:
+                    from .g05_motion_guard import execute_g05_guarded_action
+                    guarded = await robot_call(execute_g05_guarded_action, robot, action, joint_target_limiter, execute_action)
+                    if guarded is ACTION_EXECUTION_SKIPPED:
+                        sent = ACTION_EXECUTION_SKIPPED
+                    else:
+                        action, sent = guarded, None
+                else:
+                    sent = await execute_robot_action_async(robot, action, step, robot_call, execute_action)
                 if sent is ACTION_EXECUTION_SKIPPED:
                     event('operator_finish_requested', control_step=step, source='ui_stop_before_execution')
                     break
@@ -754,7 +774,11 @@ def export_recorded_run(config, assignment, run, folder, track, outcome, annotat
     if annotation is not None:
         metadata['roboeval_outcome'] = annotation
     cameras = trial_cameras(config, assignment['task'])
-    if context.get('roboeval_state_hz'):
+    if context['robot_type'] == 'franka' and (run_path / 'roboeval/recording.json').exists():
+        from .franka_continuous_export import export_continuous_trial
+        dataset = export_continuous_trial(
+            run_path, cameras, task=assignment['task']['instruction'], metadata=metadata)
+    elif context.get('roboeval_state_hz'):
         # Preserve legacy exports when upgrading a previously recorded run.
         output = run_path
         marker = run_path / 'lerobot/meta/colosseum.json'

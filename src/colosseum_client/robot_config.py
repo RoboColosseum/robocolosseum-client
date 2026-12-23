@@ -214,8 +214,8 @@ class RobotClientConfig:
         )
         if not isinstance(config.roboeval_setup, str):
             raise ValueError("roboeval_setup must be a path or empty string")
-        if config.roboeval_setup and (config.robot_type != "yam" or not config.recording or config.test):
-            raise ValueError("roboeval_setup requires real YAM recording")
+        if config.roboeval_setup and (config.robot_type not in {"yam", "franka"} or not config.recording or config.test):
+            raise ValueError("roboeval_setup requires real YAM or Franka recording")
         if type(config.roboeval_state_hz) is not int or config.roboeval_state_hz not in (0, 100):
             raise ValueError('roboeval_state_hz must be 0 (legacy) or 100 (continuous)')
         if config.roboeval_state_hz and not config.roboeval_setup:
