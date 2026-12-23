@@ -2,6 +2,10 @@
 
 All notable changes are listed here. See `VERSIONING.md` for the versioning rules.
 
+## Unreleased
+
+- Policy failures print as `Inference failed: <code>: <message>`. The Client waits up to 1 s past `deadline_ms` for the policy server's reason before it reports a bare timeout.
+
 ## v1.0.1 — 2026-12-17
 
 First versioned baseline. No functional change from the previous `main`; this release adds the versioning policy and aligns the package version with the tag.

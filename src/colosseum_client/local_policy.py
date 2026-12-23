@@ -40,6 +40,8 @@ async def capabilities(url):
 
 
 class LocalPolicyClient(ColosseumClient):
+    error_grace_s = 1.0
+
     def __init__(self, config, api_base, **kwargs):
         super().__init__(config.policy_server_url, '', '', **kwargs)
         parts = urlsplit(api_base)
@@ -281,7 +283,7 @@ class LocalPolicyClient(ColosseumClient):
                     error = pb.Error.FromString(frame.payload)
                     message = error.message.strip()
                     code = error.code.strip() or 'LOCAL_POLICY_ERROR'
-                    raise ProtocolError(f'Local inference failed: {code}{": " + message if message else ""}')
+                    raise ProtocolError(f'Inference failed: {code}{": " + message if message else ""}')
                 if frame.type == pb.LOCAL_CONTROL and getattr(self, '_recording_drain', None) is not None:
                     payload = json.loads(frame.payload)
                     future = self._recording_drain
