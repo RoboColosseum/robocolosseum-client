@@ -9,6 +9,10 @@ import sys
 ACTION_EXECUTION_SKIPPED = object()
 
 
+class ActionSkipped(RuntimeError):
+    """No action was submitted because the operator stopped the trial."""
+
+
 async def close_resources(resources):
     """Attempt every cleanup; preserve a pending error or raise the first close error."""
     original = sys.exc_info()[1]
@@ -38,7 +42,9 @@ async def execute_robot_action_async(robot, action, step, robot_call, enabled=Tr
     if not enabled:
         return None
     execute = getattr(robot, 'execute_async', None)
-    if execute is not None:
-        return await execute(action, robot_call)
-    else:
+    try:
+        if execute is not None:
+            return await execute(action, robot_call)
         return await robot_call(execute_robot_action, robot, action, step, True)
+    except ActionSkipped:
+        return ACTION_EXECUTION_SKIPPED

@@ -175,6 +175,10 @@ INTERRUPT = threading.Event()
 STOP = threading.Event()
 
 
+def execution_stop_requested():
+    return INTERRUPT.is_set()
+
+
 def save(path, document):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix('.tmp')
@@ -491,6 +495,10 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
             prepare_task = getattr(robot, 'prepare_for_task', None)
             if prepare_task is not None:
                 await robot_call(prepare_task, task)
+            try:
+                robot.execution_stop_requested = lambda: INTERRUPT.is_set() or execution_stop_requested()
+            except (AttributeError, TypeError):
+                pass
             if robot.action_space_name not in metadata.action_spaces:
                 raise ProtocolError('Assigned policy does not support this robot action space')
             if local_mode:
