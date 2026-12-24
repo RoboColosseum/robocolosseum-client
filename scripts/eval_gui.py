@@ -1136,7 +1136,8 @@ def act_eval(eid: str, body: dict):
         form['task_difficulty'] = [body['task_difficulty']]
     try:
         rv.save(eid, form, require_difficulty=action == 'submit', b6=body.get('b6'),
-                require_b6=action == 'submit' and rv.requires_b6(eid))
+                # The client refuses to upload with blank event labels, so every online submit needs them.
+                require_b6=action == 'submit' and (not offline.is_offline(eid) or rv.requires_b6(eid)))
     except ValueError as e:
         raise HTTPException(400, f'Not saved: {e}')
     if action == 'submit':
