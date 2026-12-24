@@ -570,30 +570,36 @@ def key_server_config():
     return raw if key_server.enabled(raw) else None
 
 
-def check_key_server(raw):
-    """Keys check for a Policy Server that fetches them: the Client's own keys play no part in its trials."""
-    offered, fetched = key_server.providers(raw)
-    ok, msg = key_server.check(raw)
-    KEY_SERVER[:] = offered if ok else []
+def check_key_server():
+    """Keys check for a Policy Server that fetches them: the Client's own keys play no part in its trials.
+    Only providers with an enabled key are offered to the Router."""
+    models, error = key_server.model_status(ARGS.server_dir, ARGS.server_config)
+    KEY_SERVER[:] = key_server.offered(models)
     KEY_OK.clear()
     CLAUDE_LOGIN[0] = False  # for trials; the review feedback falls back to the login by itself
-    rows = [{'provider': p, 'label': PROVIDERS[p][0].replace(' (optional)', '') if p in PROVIDERS else p.title(),
-             'ok': ok, 'msg': msg, 'source': 'Key server'} for p in fetched]
-    problems = [] if ok or not fetched else [f'Key server: {msg}']
+    status = {m['provider']: m['status'] for m in models.values()}
+    label = {p: PROVIDERS[p][0].replace(' (optional)', '') if p in PROVIDERS else p.title() for p in status}
+    rows = [{'provider': p, 'label': label[p], 'ok': s == 'enabled', 'msg': key_server.STATUS.get(s, s),
+             'source': 'Key server'} for p, s in status.items()]
+    problems = [f'Key server: {error}'] if error else []
     if 'dream' in needed_providers():  # the Dream SDK reads its key on this station, not from the key server
         key = KEYS.get('dream', '')
-        dream_ok, dream_msg = verify_key('dream', key) if key else (False, 'missing')
-        rows.append({'provider': 'dream', 'label': PROVIDERS['dream'][0], 'ok': dream_ok, 'msg': dream_msg,
+        ok, msg = verify_key('dream', key) if key else (False, 'missing')
+        rows.append({'provider': 'dream', 'label': PROVIDERS['dream'][0], 'ok': ok, 'msg': msg,
                      'source': 'API key' if key else ''})
-        if not dream_ok:
-            problems.append(f"{PROVIDERS['dream'][0]} key {dream_msg}")
+        if not ok:
+            problems.append(f"{PROVIDERS['dream'][0]} key {msg}")
     with S.lock:
         S.keys = rows
         S.touch()
-    if not problems:
-        return S.set_check('keys', 'ok', 'The Policy Server gets the LLM keys from the key server when a trial starts.'
-                           if fetched else 'Not needed by these policies (no cloud LLM).')
-    S.set_check('keys', 'fail', 'Please check your keys: ' + '; '.join(problems) + '.')
+    if problems:
+        return S.set_check('keys', 'fail', 'Please check your keys: ' + '; '.join(problems) + '.')
+    off = key_server.left_out(models)
+    left_out = f" Left out of evaluations, no enabled key: {', '.join(off)}." if off else ''
+    if models and not KEY_SERVER:
+        return S.set_check('keys', 'fail', 'No LLM key is enabled on the key server.' + left_out)
+    S.set_check('keys', 'ok', ('Keys come from the key server.' if models else
+                               'Not needed by these policies (no cloud LLM).') + left_out)
 
 
 def trial_credentials():
@@ -602,6 +608,12 @@ def trial_credentials():
         return {p: key_server.PLACEHOLDER for p in KEY_SERVER}, {}
     return ({p: KEYS[p] for p in KEY_OK if p in KEYS and p in LLM_PROVIDERS},
             {'anthropic': 'claude-code'} if CLAUDE_LOGIN[0] else {})
+
+
+def vla_policies():
+    """Whether the Policy Server config serves any policy that needs no LLM key."""
+    raw = key_server_config() or {}
+    return any(m.get('model_type', 'vla') == 'vla' for m in raw.get('models') or [])
 
 
 def verify_key(provider, key):
@@ -667,9 +679,8 @@ def check_keys():
             S.touch()
         return S.set_check('keys', 'ok', 'Not needed offline: cloud LLM policies are left out.')
     S.set_check('keys', 'running', 'Checking each API key with its provider…')
-    central = key_server_config()
-    if central is not None:
-        return check_key_server(central)
+    if key_server_config() is not None:
+        return check_key_server()
     KEY_SERVER.clear()
     needed = llm_policies() or 'dream' in needed_providers()
     required = needed_providers()  # providers a model in the Policy Server config needs
@@ -999,6 +1010,16 @@ PROMPTS_SYS = _Sys()
 def record_thread(form):
     # The Router assigns LLM policies to stations that offer LLM credentials, so offer them only when
     # this Policy Server serves an LLM policy; otherwise it would get a model it cannot run.
+    if key_server_config() is not None and llm_policies() and not OFFLINE[0]:
+        S.set_run(phase='starting', side=None, message='Checking which keys are enabled…')
+        try:
+            check_key_server()  # a key may have been paused since the Setup page was checked
+        except Exception as e:
+            KEY_SERVER.clear()
+            print(f'Key server check failed: {type(e).__name__}: {e}')
+        if not KEY_SERVER and not vla_policies():
+            HW.release()
+            return S.set_run(phase='error', message='Not started: no LLM key is enabled on the key server.')
     keys, logins = trial_credentials() if llm_policies() else ({}, {})
     config = replace(CONFIG, track='open', instruction=form.get('instruction', '').strip(),
                      scene=form.get('scene', '').strip() or CONFIG.scene,

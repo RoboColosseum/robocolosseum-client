@@ -1,6 +1,6 @@
-"""With a key server, the eval GUI needs no provider keys of its own and offers what the Policy Server serves."""
+"""With a key server, the eval GUI needs no provider keys of its own and offers only enabled ones."""
 import importlib
-import socket
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,24 +8,27 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-MODELS = [{'name': 'gpt-6-2-astra', 'model_type': 'llm'}, {'name': 'gemini-4-neon', 'model_type': 'llm'},
-          {'name': 'kimi-k3.1-pro', 'model_type': 'llm', 'backend_options': {'llm_endpoint': 'openrouter'}},
-          {'name': 'dream-1', 'model_type': 'vla'}]
+GPT, GEMINI, KIMI, DEEPSEEK = 'gpt-6-2-astra', 'gemini-4-neon', 'kimi-k3.1-pro', 'deepseek-v4.1-flash-1017'
+PROVIDER = {GPT: 'openai', GEMINI: 'google', KIMI: 'openrouter', DEEPSEEK: 'openrouter'}
+
+
+def models(**status):
+    names = {'gpt': GPT, 'gemini': GEMINI, 'kimi': KIMI, 'deepseek': DEEPSEEK}
+    return {names[k]: {'provider': PROVIDER[names[k]], 'status': v} for k, v in status.items()}
 
 
 @pytest.fixture
-def listener():
-    with socket.create_server(('127.0.0.1', 0)) as server:
-        yield f'http://127.0.0.1:{server.getsockname()[1]}'
+def key_server(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'scripts'))
+    return importlib.import_module('key_server')
 
 
 @pytest.fixture
-def gui(tmp_path, monkeypatch):
+def gui(tmp_path, monkeypatch, key_server):
     if sys.version_info < (3, 12):
         pytest.skip('Existing review_evals.py uses Python 3.12 f-string syntax')
     for name in ('fastapi', 'uvicorn'):
         pytest.importorskip(name, reason='The GUI is an optional extra')
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'scripts'))
     module = importlib.import_module('eval_gui')
     monkeypatch.setattr(module, 'ARGS', SimpleNamespace(server_dir=tmp_path, server_config='server.yaml'),
                         raising=False)
@@ -38,51 +41,104 @@ def gui(tmp_path, monkeypatch):
     return module
 
 
-def serve(gui, tmp_path, url, mode=0o600, models=MODELS):
-    secret = tmp_path / 'key.secret'
-    secret.write_text('secret\n')
-    secret.chmod(mode)
-    (tmp_path / 'server.yaml').write_text(yaml.safe_dump({'models': models, 'key_server': {
-        'url': url, 'device_id': 'station-1', 'secret_file': str(secret)}}))
+def serve(gui, monkeypatch, status, error='', vla=True, central=True):
+    config = [{'name': name, 'model_type': 'llm'} for name in status] + [{'name': 'act'}] * vla
+    (gui.ARGS.server_dir / 'server.yaml').write_text(yaml.safe_dump(
+        {'models': config, **({'key_server': {'url': 'http://keys:9180'}} if central else {})}))
+    monkeypatch.setattr(gui.key_server, 'model_status', lambda *a: (status, error))
 
 
-def test_key_server_replaces_local_keys(gui, tmp_path, listener, monkeypatch):
+# ---- which providers the Router is offered
+@pytest.mark.parametrize('status, offered', [
+    (dict(gpt='enabled', gemini='enabled', kimi='enabled'), {'openai', 'google', 'moonshot'}),
+    (dict(gpt='enabled', gemini='no_key', kimi='paused'), {'openai'}),
+    (dict(gpt='paused', gemini='no_key'), set()),
+    (dict(deepseek='enabled', kimi='enabled'), {'openrouter', 'moonshot'}),
+    ({}, set())])
+def test_only_enabled_providers_are_offered(key_server, status, offered):
+    status = models(**status)
+    assert set(key_server.offered(status)) == offered
+    assert all(status[name]['status'] != 'enabled' for name in key_server.left_out(status))
+
+
+def test_openrouter_is_not_offered_when_it_would_cover_a_disabled_model(key_server):
+    status = models(deepseek='enabled', kimi='no_key')
+    status[KIMI]['provider'] = 'moonshot'  # its own key, which is missing
+    assert key_server.offered(status) == []
+
+
+# ---- the Setup page and a recording
+def test_key_server_replaces_local_keys(gui, monkeypatch):
     monkeypatch.setattr(gui, 'verify_key', lambda *a: pytest.fail('a local key was checked'))
-    serve(gui, tmp_path, listener)
+    serve(gui, monkeypatch, models(gpt='enabled', kimi='no_key', gemini='paused'))
     gui.check_keys()
-    assert gui.S.checks['keys']['status'] == 'ok'
-    assert [row['provider'] for row in gui.S.keys] == ['openai', 'google', 'openrouter']
-    keys, logins = gui.trial_credentials()
-    assert set(keys) == {'openai', 'google', 'moonshot'} and logins == {}
-    assert set(keys.values()) == {'from-key-server'}  # never the local key
+    check = gui.S.checks['keys']
+    assert check['status'] == 'ok' and KIMI in check['detail'] and GEMINI in check['detail'] and GPT not in check['detail']
+    assert {row['provider']: row['ok'] for row in gui.S.keys} == {'openai': True, 'openrouter': False, 'google': False}
+    assert gui.trial_credentials() == ({'openai': 'from-key-server'}, {})  # never the local key
 
 
-@pytest.mark.parametrize('problem', ['unreachable', 'secret_mode', 'no_secret'])
-def test_problem_fails_the_check_and_offers_no_llm(gui, tmp_path, listener, problem):
-    if problem == 'unreachable':
-        with socket.create_server(('127.0.0.1', 0)) as closed:
-            listener = f'http://127.0.0.1:{closed.getsockname()[1]}'
-    serve(gui, tmp_path, listener, mode=0o644 if problem == 'secret_mode' else 0o600)
-    if problem == 'no_secret':
-        (tmp_path / 'key.secret').unlink()
+@pytest.mark.parametrize('status, error', [(dict(gpt='paused', kimi='no_key'), ''), ({}, 'unreachable')])
+def test_no_enabled_key_or_no_answer_offers_no_llm(gui, monkeypatch, status, error):
+    serve(gui, monkeypatch, models(**status), error)
     gui.check_keys()
     assert gui.S.checks['keys']['status'] == 'fail'
     assert gui.trial_credentials() == ({}, {})
 
 
-def test_without_the_section_local_keys_are_used(gui, tmp_path, monkeypatch):
+def record(gui, monkeypatch):
+    asked = []
+    monkeypatch.setattr(gui, 'CONFIG', SimpleNamespace(scene='', evaluator='', max_trial_steps=5), raising=False)
+    monkeypatch.setattr(gui, 'replace', lambda config, **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(gui.record_evals, 'record', lambda config, **kw: asked.append(config) or 'ev')
+    assert gui.HW.acquire(blocking=False)
+    gui.record_thread({})
+    assert gui.HW.acquire(blocking=False)  # the cameras and arms are free again
+    gui.HW.release()
+    return asked
+
+
+def test_a_key_paused_after_the_check_is_not_offered(gui, monkeypatch):
+    serve(gui, monkeypatch, models(gpt='enabled', gemini='enabled'))
+    gui.check_keys()
+    serve(gui, monkeypatch, models(gpt='enabled', gemini='paused'))
+    assert set(record(gui, monkeypatch)[0].llm_api_keys) == {'openai'}
+
+
+def test_nothing_is_recorded_when_every_policy_needs_a_disabled_key(gui, monkeypatch):
+    serve(gui, monkeypatch, models(gpt='paused'), vla=False)
+    assert record(gui, monkeypatch) == [] and gui.S.run['phase'] == 'error'
+    serve(gui, monkeypatch, models(gpt='paused'), vla=True)  # the Router can still assign the others
+    assert record(gui, monkeypatch)[0].llm_api_keys == {}
+
+
+def test_without_the_section_local_keys_are_used(gui, monkeypatch):
     monkeypatch.setattr(gui, 'CLAUDE_LOGIN', [False])
-    (tmp_path / 'server.yaml').write_text(yaml.safe_dump({'models': MODELS}))
+    serve(gui, monkeypatch, models(gpt='enabled'), central=False)
     assert gui.trial_credentials() == ({'openai': 'local-key'}, {})
 
 
+# ---- asking the Policy Server's command
+@pytest.mark.parametrize('stdout, stderr, expected', [
+    ('noise\n' + json.dumps({'models': models(gpt='enabled')}), '', (models(gpt='enabled'), '')),
+    (json.dumps({'error': 'no route'}), '', ({}, 'no route')),
+    ('', 'No module named colosseum_policy_server.key_status', ({}, 'update the Policy Server: it cannot say which keys are enabled')),
+    ('garbage', '', ({}, 'the key server check gave no usable answer'))])
+def test_command_output(key_server, monkeypatch, stdout, stderr, expected):
+    monkeypatch.setattr(key_server.subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout=stdout, stderr=stderr))
+    assert key_server.model_status('.', 'c.yaml') == expected
+
+
 @pytest.mark.parametrize('key, status', [('dream-key', 'ok'), ('', 'fail')])
-def test_dream_key_is_still_checked_on_the_station(gui, tmp_path, listener, monkeypatch, key, status):
+def test_dream_key_is_still_checked_on_the_station(gui, monkeypatch, key, status):
+    serve(gui, monkeypatch, models(gpt='enabled', gemini='no_key'))
+    config = yaml.safe_load((gui.ARGS.server_dir / 'server.yaml').read_text())
+    config['models'].append({'name': 'dream-1', 'model_type': 'vla', 'backend_options': {'backend': 'dreamlabs'}})
+    (gui.ARGS.server_dir / 'server.yaml').write_text(yaml.safe_dump(config))
     monkeypatch.setattr(gui, 'KEYS', {'dream': key})
     monkeypatch.setattr(gui, 'verify_key', lambda provider, key: (provider == 'dream', 'works'))
-    dream = {'name': 'dream-1', 'model_type': 'vla', 'backend_options': {'backend': 'dreamlabs'}}
-    serve(gui, tmp_path, listener, models=[MODELS[0], dream])
     gui.check_keys()
     assert gui.S.checks['keys']['status'] == status
-    assert [row['provider'] for row in gui.S.keys] == ['openai', 'dream']
+    assert {row['provider']: row['ok'] for row in gui.S.keys} == {
+        'openai': True, 'google': False, 'dream': bool(key)}
     assert set(gui.trial_credentials()[0]) == {'openai'}
