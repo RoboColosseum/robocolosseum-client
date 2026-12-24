@@ -43,6 +43,7 @@ from PIL import Image
 HERE = Path(__file__).resolve().parent
 CLIENT = HERE.parent
 sys.path.insert(0, str(HERE))
+import key_server  # noqa: E402
 import offline_router as offline  # noqa: E402
 import record_evals  # noqa: E402
 import review_evals as rv  # noqa: E402
@@ -487,6 +488,7 @@ LLM_PROVIDERS = ('openai', 'xai', 'anthropic', 'google', 'openrouter')
 DREAM_CREDENTIALS = Path.home() / '.dreamlabs/credentials'
 KEYS = {}        # provider -> key, loaded from --llm-keys
 KEY_OK = set()   # providers whose key passed the last verification
+KEY_SERVER = []  # providers to offer the Router whose keys the Policy Server fetches from the key server
 CLAUDE_LOGIN = [False]  # Claude runs on the Claude Code login (no Anthropic key saved) and it works
 
 
@@ -559,6 +561,49 @@ def save_dream_credentials(key):
     os.chmod(DREAM_CREDENTIALS, 0o600)
 
 
+def key_server_config():
+    """The Policy Server config when it fetches LLM keys from a central key server, else None."""
+    try:
+        raw = yaml.safe_load((ARGS.server_dir / ARGS.server_config).read_text())
+    except OSError:
+        return None
+    return raw if key_server.enabled(raw) else None
+
+
+def check_key_server(raw):
+    """Keys check for a Policy Server that fetches them: the Client's own keys play no part in its trials."""
+    offered, fetched = key_server.providers(raw)
+    ok, msg = key_server.check(raw)
+    KEY_SERVER[:] = offered if ok else []
+    KEY_OK.clear()
+    CLAUDE_LOGIN[0] = False  # for trials; the review feedback falls back to the login by itself
+    rows = [{'provider': p, 'label': PROVIDERS[p][0].replace(' (optional)', '') if p in PROVIDERS else p.title(),
+             'ok': ok, 'msg': msg, 'source': 'Key server'} for p in fetched]
+    problems = [] if ok or not fetched else [f'Key server: {msg}']
+    if 'dream' in needed_providers():  # the Dream SDK reads its key on this station, not from the key server
+        key = KEYS.get('dream', '')
+        dream_ok, dream_msg = verify_key('dream', key) if key else (False, 'missing')
+        rows.append({'provider': 'dream', 'label': PROVIDERS['dream'][0], 'ok': dream_ok, 'msg': dream_msg,
+                     'source': 'API key' if key else ''})
+        if not dream_ok:
+            problems.append(f"{PROVIDERS['dream'][0]} key {dream_msg}")
+    with S.lock:
+        S.keys = rows
+        S.touch()
+    if not problems:
+        return S.set_check('keys', 'ok', 'The Policy Server gets the LLM keys from the key server when a trial starts.'
+                           if fetched else 'Not needed by these policies (no cloud LLM).')
+    S.set_check('keys', 'fail', 'Please check your keys: ' + '; '.join(problems) + '.')
+
+
+def trial_credentials():
+    """The LLM keys and account logins to offer for a recording."""
+    if key_server_config() is not None:
+        return {p: key_server.PLACEHOLDER for p in KEY_SERVER}, {}
+    return ({p: KEYS[p] for p in KEY_OK if p in KEYS and p in LLM_PROVIDERS},
+            {'anthropic': 'claude-code'} if CLAUDE_LOGIN[0] else {})
+
+
 def verify_key(provider, key):
     """List models with the key: proves it is accepted without spending tokens. Returns (ok, message)."""
     try:
@@ -622,6 +667,10 @@ def check_keys():
             S.touch()
         return S.set_check('keys', 'ok', 'Not needed offline: cloud LLM policies are left out.')
     S.set_check('keys', 'running', 'Checking each API key with its provider…')
+    central = key_server_config()
+    if central is not None:
+        return check_key_server(central)
+    KEY_SERVER.clear()
     needed = llm_policies() or 'dream' in needed_providers()
     required = needed_providers()  # providers a model in the Policy Server config needs
     rows, problems = [], []
@@ -950,13 +999,12 @@ PROMPTS_SYS = _Sys()
 def record_thread(form):
     # The Router assigns LLM policies to stations that offer LLM credentials, so offer them only when
     # this Policy Server serves an LLM policy; otherwise it would get a model it cannot run.
-    serves_llm = llm_policies()
+    keys, logins = trial_credentials() if llm_policies() else ({}, {})
     config = replace(CONFIG, track='open', instruction=form.get('instruction', '').strip(),
                      scene=form.get('scene', '').strip() or CONFIG.scene,
                      evaluator=form.get('evaluator', '').strip() or CONFIG.evaluator,
                      max_trial_steps=int(form.get('max_steps') or CONFIG.max_trial_steps),
-                     llm_api_keys={p: KEYS[p] for p in KEY_OK if p in KEYS and p in LLM_PROVIDERS} if serves_llm else {},
-                     llm_account_logins={'anthropic': 'claude-code'} if CLAUDE_LOGIN[0] and serves_llm else {})
+                     llm_api_keys=keys, llm_account_logins=logins)
     resume = form.get('resume') or None
     offline.ACTIVE = offline.is_offline(resume) if resume else OFFLINE[0]
     S.set_run(phase='starting', side=None, step=0, max_steps=config.max_trial_steps, eval_id=resume,
