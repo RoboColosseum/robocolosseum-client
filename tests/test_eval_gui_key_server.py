@@ -127,3 +127,18 @@ def test_without_the_section_local_keys_are_used(gui, monkeypatch):
 def test_command_output(key_server, monkeypatch, stdout, stderr, expected):
     monkeypatch.setattr(key_server.subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout=stdout, stderr=stderr))
     assert key_server.model_status('.', 'c.yaml') == expected
+
+
+@pytest.mark.parametrize('key, status', [('dream-key', 'ok'), ('', 'fail')])
+def test_dream_key_is_still_checked_on_the_station(gui, monkeypatch, key, status):
+    serve(gui, monkeypatch, models(gpt='enabled', gemini='no_key'))
+    config = yaml.safe_load((gui.ARGS.server_dir / 'server.yaml').read_text())
+    config['models'].append({'name': 'dream-1', 'model_type': 'vla', 'backend_options': {'backend': 'dreamlabs'}})
+    (gui.ARGS.server_dir / 'server.yaml').write_text(yaml.safe_dump(config))
+    monkeypatch.setattr(gui, 'KEYS', {'dream': key})
+    monkeypatch.setattr(gui, 'verify_key', lambda provider, key: (provider == 'dream', 'works'))
+    gui.check_keys()
+    assert gui.S.checks['keys']['status'] == status
+    assert {row['provider']: row['ok'] for row in gui.S.keys} == {
+        'openai': True, 'google': False, 'dream': bool(key)}
+    assert set(gui.trial_credentials()[0]) == {'openai'}

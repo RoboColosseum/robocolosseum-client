@@ -12,6 +12,7 @@ import argparse
 import html
 import json
 import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -282,7 +283,11 @@ def router(ev, action, reason=''):
     stdin = 'n\n' if action == 'submit' else reason.replace('\n', ' ') + '\n'  # n = don't start a next eval
     log = (ROOT / ev / 'review-router.log').open('a')
     log.write(f'\n$ colosseum-robot {CONFIG} {flag} {ev}\n'); log.flush()
-    job = subprocess.Popen([str(CLIENT / '.venv/bin/colosseum-robot'), str(CONFIG), flag, ev], cwd=CLIENT,
+    # The colosseum-robot of the environment running this script (a .venv or a conda env).
+    robot_cli = Path(sys.executable).parent / 'colosseum-robot'
+    if not robot_cli.is_file():
+        robot_cli = CLIENT / '.venv/bin/colosseum-robot'
+    job = subprocess.Popen([str(robot_cli), str(CONFIG), flag, ev], cwd=CLIENT,
                            stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True)
     job.stdin.write(stdin); job.stdin.close()
     JOBS[ev] = job

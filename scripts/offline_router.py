@@ -8,6 +8,7 @@ policies are left out because they need the internet. Any Router call this stand
 """
 import asyncio
 import json
+import os
 import random
 import re
 import secrets
@@ -24,6 +25,9 @@ STATE = 'offline.json'
 ACTION_DIMS = {'yam': 14, 'so101': 6, 'bi_so101': 12}  # joint_position action size, as in evaluation.run_trial
 ACTIVE = False  # set by the caller before run_evaluation: new evals (and their API) go offline
 RealEvalAPI = ev.EvalAPI
+# TEMPORARY (2026-12-12): OFFLINE_INCLUDE_LLM=1 also offers cloud LLM policies offline (no Router, but the
+# LLM APIs still need internet), for the GPT-6.2 vs GPT-6.3 A/B. Unset, offline mode is unchanged.
+INCLUDE_LLM = os.environ.get('OFFLINE_INCLUDE_LLM') == '1'
 
 
 def is_offline(eval_id):
@@ -35,13 +39,15 @@ def policies(server_config, config):
     raw = yaml.safe_load(Path(server_config).read_text())
     out = []
     for m in raw.get('models') or []:
-        if m.get('model_type', 'vla') != 'vla':
+        llm = m.get('model_type', 'vla') == 'llm'
+        if m.get('model_type', 'vla') != 'vla' and not (llm and INCLUDE_LLM):
             continue
         # Any control_hz: each run is paced at its own model's rate.
         if m.get('action_space') != 'joint_position' or int(m.get('action_dim', 0)) != ACTION_DIMS.get(config.robot_type):
             continue
-        out.append((m['name'], {k: m[k] for k in ('url', 'revision', 'action_space', 'action_dim',
-                                                   'control_hz', 'max_horizon')} | {'subfolder': ''}))
+        model = {k: m[k] for k in ('url', 'revision', 'action_space', 'action_dim', 'control_hz', 'max_horizon')}
+        # An LLM is identified by name as well (the Policy Server matches model_type and name too).
+        out.append((m['name'], model | ({'model_type': 'llm', 'name': m['name']} if llm else {'subfolder': ''})))
     return out
 
 
