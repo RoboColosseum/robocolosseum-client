@@ -596,6 +596,8 @@ async function loadDetail(id){
   $('#submitBtn').onclick=()=>{if(d.runs.some(r=>$('#sc-'+r.side).value==='')||!pref)return toast('Give both runs a score and choose which was better.');
     const difficulty=$('#taskDifficulty');
     if(!difficulty.disabled&&(!difficulty.value||!difficulty.checkValidity())){difficulty.focus();return toast('Task difficulty must be an integer from 1 to 10')}
+    const blank=d.offline?[]:[...document.querySelectorAll('[data-b6-run]')].filter(s=>!s.value);
+    if(blank.length){blank[0].focus();return toast('Not submitted. Under “Observed events”, select: '+d.runs.map(r=>[r.side,blank.filter(s=>s.dataset.b6Run===r.id).map(s=>s.dataset.b6Field)]).filter(([,f])=>f.length).map(([side,f])=>`Policy ${side}: ${f.join(', ')}`).join('; ')+'.')}
     if(!$('#fb').value.trim()&&!confirm('Submit without any feedback text?'))return;
     if(d.offline){if(!confirm('Keep this result? It stays on this computer, is not uploaded, and can no longer be edited.'))return;
       return api('/api/evals/'+id,body('submit')).then(r=>{toast(r.msg);loadEvals()}).catch(e=>toast(e.message))}
