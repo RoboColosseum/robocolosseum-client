@@ -108,6 +108,12 @@ that does not share a USB 2.0 bus with a wrist camera; see
 [CaP-X models](docs/local-evals.md#cap-x-models).
 A software STOP is not an emergency stop, so keep the physical stop within reach.
 
+**Harness Eval Station.** `scripts/eval_gui.py --harness` is the same window for
+the robot agent harnesses only (Show-Harness, uni-robot-agent, AMP1 basic and,
+on SO-101, ORAH). It runs offline and pairs the two least-tested harnesses for each
+evaluation, never a VLA or another LLM policy. See
+[harness-bench harnesses](docs/local-evals.md#harness-bench-harnesses).
+
 ## Reference
 
 [Evaluation flow & API reference](docs/client-reference.md)

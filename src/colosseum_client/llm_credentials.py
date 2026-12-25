@@ -27,6 +27,17 @@ OPENROUTER_PROVIDERS = ('openrouter', 'alibaba', 'moonshot')
 # entry in llm_api_urls (its schema, checked 2026-12-09). The Router rejects the whole request
 # with 422 if either list holds anything else, so a provider missing here is never offered.
 ROUTER_PROVIDERS = ('openai', 'xai', 'anthropic', 'google', 'alibaba', 'moonshot', 'openrouter')
+# Robot agent harnesses, served by the Policy Server's harness backend as <llm>-<harness>
+# (for example claude-fable-5-2-show-harness). Each calls its model's API itself, so it
+# needs the provider's API key: a Claude Code login does not run it.
+HARNESS_SUFFIXES = ('-show-harness', '-uni-agent', '-amp1-basic', '-orah')
+# A harness may think for minutes before a move, so its inference deadline is at least this.
+HARNESS_DEADLINE_MS = 600000
+
+
+def is_harness_model(name):
+    """Whether an assigned LLM model name is a robot agent harness."""
+    return isinstance(name, str) and name.endswith(HARNESS_SUFFIXES)
 
 
 def model_provider(name):
@@ -68,15 +79,20 @@ def local_preparation(preparation, keys, policy_url, *, account_logins=None,
         return preparation
     require_secure_policy_url(policy_url)
     provider = model_provider(model.get('name', ''))
-    logins = account_logins or {}
+    harness = is_harness_model(model.get('name'))
+    # A harness needs the API key itself, so a configured Claude Code login is not used for it.
+    logins = {} if harness else (account_logins or {})
     options = {'use_local_action_contract': True} if use_local_action_contract else {}
     if provider == 'anthropic' and logins.get('anthropic') == 'claude-code':
         options['auth_method'] = 'claude-code'
         return {**preparation, 'message': json.dumps({'client_options': options})}
     key = keys.get(provider) or (keys.get('openrouter') if provider in OPENROUTER_PROVIDERS else None)
-    account = (account_logins or {}).get(provider)
+    account = logins.get(provider)
     if account == 'claude-code' and provider == 'anthropic':
         return {**preparation, 'llm_auth': 'claude-code'}
+    if not key and harness:
+        raise ValueError(f"Assigned agent harness {model.get('name')} needs the {provider} API key in "
+                         'llm_api_keys; an account login cannot run a harness')
     if not key:
         raise ValueError('Assigned LLM has no matching Client API key')
     result = {**preparation, 'api_key': key}

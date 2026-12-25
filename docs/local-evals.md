@@ -379,3 +379,99 @@ depth only when the Policy Server asks for it (see
 The Eval Station command does not change. The first step of a CaP-X run waits
 while SAM3 loads. The arms are not collision-checked against each other, so
 keep the emergency stop within reach.
+
+## harness-bench harnesses
+
+The Policy Server can also run three training-free agent harnesses from
+harness-bench on the 14-value YAM joint contract and the 6-value SO-101
+contract: Show-Harness
+(`<llm>-show-harness`), uni-robot-agent (`<llm>-uni-agent`) and AMP1
+(`<llm>-amp1-basic`), with Claude or GPT as `<llm>`, for example
+`claude-fable-5-2-show-harness`. Each runs its own control loop and model calls
+in its own environment on the Policy Server; the Client sends the same three
+camera images and joint state as for the joint LLMs and needs no new install.
+See the Policy Server's
+[harness guide](https://github.com/frodobots-org/colosseum-policy-server/blob/main/docs/harnesses.md)
+for what each harness does and which harness-bench harnesses cannot run on this
+rig (those that need depth on every camera or camera poses).
+
+The Router does not register these names, so they are evaluated in the
+**Harness Eval Station**: the Eval Station started with `--harness`. It is the
+same window (setup checks, live A/B recording, blind scoring, review), with
+these differences:
+
+- It always runs offline, with a local stand-in for the Router: each evaluation
+  picks two **harness** policies from the Policy Server config as A and B,
+  choosing the ones that have finished the fewest runs so far, so a few evals
+  try every harness on the robot. It never picks a VLA or
+  another LLM policy, even if the config lists one. The policies behind A and
+  B are revealed only after the result is kept, and nothing is uploaded.
+- The Online/Offline switch is hidden, and the GPU check is skipped. The Router
+  check becomes **Local test router**: the fake router on this computer, listing
+  the harnesses it pairs and how many runs each has finished.
+- All setup checks run when the station starts (they only read: no motor power,
+  no GPU), which also starts the Policy Server.
+- The live view shows every camera: the top one, with the wrist cameras beside
+  it.
+- The only key is the **Anthropic API key**: every harness runs on Claude and
+  calls the Claude API with it. A Claude subscription (Claude Code login) does
+  not replace the key: the harnesses are separate programs calling the API,
+  uni-robot-agent included, which runs Claude Code through the Agent SDK. The
+  login still writes the review feedback when no key is saved.
+- An eval does not start unless the Client's `deadline_ms` is at least 600000.
+
+1. Set up the harness environments and the Policy Server config as described in
+   the harness guide: copy `configs/local-runtime-yam-harness.yaml.example` (or
+   the SO-101 one) to `configs/local-runtime-yam-harness.yaml` and fill in the
+   rig's joint limits. Both examples list only harnesses, each on Claude Fable
+   5.2 at medium effort, so a pair differs only in the method.
+2. In the Client config, set `deadline_ms: 600000`. The harnesses may think for
+   minutes before a move; the 30000 ms default ends the run first.
+3. Start the Harness Eval Station:
+   ```bash
+   .venv/bin/python scripts/eval_gui.py --harness --config configs/robot.yam-joint-llm.yaml
+   ```
+   Without `--server-config` it uses the Policy Server's
+   `configs/local-runtime-<robot>-harness.yaml`. Paste the Anthropic API key
+   under **API keys…**. The harnesses call their model APIs, so the rig needs the
+   internet.
+
+The plain Eval Station can still pair a harness with other local policies, for
+example a VLA: start it with `--offline --offline-llms` and a config that lists
+both.
+
+On an SO-101 rig the same station runs the three harnesses above and ORAH
+(`<llm>-orah`, for example `claude-fable-5-2-orah`) with the Policy Server's
+`configs/local-runtime-so101-harness.yaml.example`; pass your SO-101 Client
+config to `--config`. ORAH explores before its attempt, so give it a generous
+`max_llm_calls` and `deadline_ms` as above.
+
+A harness ends its run itself (its own final check, `finish`, or
+`finish_episode`) and then holds the arms where they are; press **Task done** to
+end the run and score it. Its own verdict never counts as success. Each run's
+harness record (model calls, its stop reason, the harness's own logs) is in the
+Policy Server's `agent-logs/`.
+
+## Agent harness models
+
+The Router can assign robot agent harnesses that the Policy Server runs
+locally (see the Policy Server's `docs/harnesses.md`). Their names end in the
+harness: `claude-fable-5-2-show-harness`, `-uni-agent` and `-amp1-basic` on YAM
+(14 joint values) and SO-101 (6), and `claude-fable-5-2-orah` on SO-101 only.
+Each is registered with `url: https://api.anthropic.com/v1`,
+`revision: harness-bench-3f04a1e`, `action_space: joint_position`,
+`control_hz: 30` and `max_horizon: 150`, and the Policy Server config must
+list the same values.
+
+When the Router assigns one, the Client:
+
+- sends the Anthropic API key from `llm_api_keys`. A harness calls the Claude
+  API itself, so a Claude Code login (`llm_account_logins`) cannot run it: the
+  trial stops before the robot moves if no key is set;
+- waits up to 600000 ms for each plan, whatever `deadline_ms` says, because a
+  harness may think for minutes before a move;
+- expects joint control, even when an SO-101 config sets
+  `llm_control_mode: eef_delta_pose`.
+
+The Eval Station command does not change. Keep the emergency stop within reach:
+a harness plans its own motions.
