@@ -3,11 +3,17 @@
 It picks two different local policies at random from the Policy Server config, as the Router would,
 and answers the client's Router calls on this computer. Nothing is sent anywhere: the eval stays in
 evaluation_dir under an ev_offline_ ID, with the policy behind each side in offline.json. Cloud LLM
-policies are left out because they need the internet. Any Router call this stand-in does not know
-(results, video or dataset uploads) raises instead of going out.
+policies are left out because they need the internet, unless INCLUDE_LLM is set (Eval Station
+--offline-llms): then the Policy Server's LLM policies whose provider has a Client API key are picked
+too. That is how policies the Router does not register, such as the harness-bench harnesses
+(<llm>-show-harness, <llm>-uni-agent, <llm>-amp1-basic on YAM; <llm>-orah on SO-101), are evaluated
+A/B on this rig; their model calls still need the internet. With HARNESS_ONLY (Eval Station
+--harness) only those harness policies are picked, never a VLA or another LLM policy. Any Router call
+this stand-in does not know (results, video or dataset uploads) raises instead of going out.
 """
 import asyncio
 import json
+import itertools
 import random
 import re
 import secrets
@@ -17,12 +23,17 @@ import yaml
 
 import colosseum_client.evaluation as ev
 import colosseum_client.local_policy as lp
+from colosseum_client.llm_credentials import OPENROUTER_PROVIDERS, model_provider
 from colosseum_client.local_protocol import decode_control, encode_control
 
 PREFIX = 'ev_offline_'
 STATE = 'offline.json'
 ACTION_DIMS = {'yam': 14, 'so101': 6, 'bi_so101': 12}  # joint_position action size, as in evaluation.run_trial
 ACTIVE = False  # set by the caller before run_evaluation: new evals (and their API) go offline
+INCLUDE_LLM = False  # also pick the Policy Server's LLM policies (they call their APIs over the internet)
+HARNESS_ONLY = False  # pick only robot agent harnesses (Eval Station --harness)
+#: Model-name suffixes the Policy Server's harness backend serves (<llm><suffix>).
+HARNESS_SUFFIXES = ('-show-harness', '-uni-agent', '-amp1-basic', '-orah')
 RealEvalAPI = ev.EvalAPI
 
 
@@ -30,18 +41,41 @@ def is_offline(eval_id):
     return bool(eval_id) and eval_id.startswith(PREFIX)
 
 
-def policies(server_config, config):
-    """(name, model) for each local policy that fits this robot, model as the Router would send it."""
+def is_harness(name):
+    """Whether a Policy Server model name is a robot agent harness, such as claude-fable-5-2-orah."""
+    return any(name.endswith(suffix) and len(name) > len(suffix) for suffix in HARNESS_SUFFIXES)
+
+
+def llm_runnable(name, keys):
+    """Whether an LLM policy can run with these Client keys (provider -> key), as local_preparation picks them."""
+    provider = model_provider(name)
+    return bool(provider) and bool(keys.get(provider) or (provider in OPENROUTER_PROVIDERS and keys.get('openrouter')))
+
+
+def policies(server_config, config, keys=None):
+    """(name, model) for each local policy that fits this robot, model as the Router would send it.
+
+    LLM policies are included only with INCLUDE_LLM, and only those whose provider has a key in ``keys``
+    (provider -> key; default: the config's llm_api_keys). With HARNESS_ONLY only harness policies are,
+    and only Claude ones (the Anthropic key is the only one counted).
+    """
     raw = yaml.safe_load(Path(server_config).read_text())
+    keys = config.llm_api_keys if keys is None else keys
+    if HARNESS_ONLY:  # the Harness Eval Station runs Claude harnesses on the Anthropic API key only
+        keys = {'anthropic': keys['anthropic']} if keys.get('anthropic') else {}
     out = []
     for m in raw.get('models') or []:
-        if m.get('model_type', 'vla') != 'vla':
+        llm = m.get('model_type', 'vla') == 'llm'
+        if HARNESS_ONLY and not (llm and is_harness(str(m.get('name', '')))):
+            continue
+        if m.get('model_type', 'vla') not in ('vla', 'llm') or (llm and not ((INCLUDE_LLM or HARNESS_ONLY) and llm_runnable(m['name'], keys))):
             continue
         # Any control_hz: each run is paced at its own model's rate.
         if m.get('action_space') != 'joint_position' or int(m.get('action_dim', 0)) != ACTION_DIMS.get(config.robot_type):
             continue
-        out.append((m['name'], {k: m[k] for k in ('url', 'revision', 'action_space', 'action_dim',
-                                                   'control_hz', 'max_horizon')} | {'subfolder': ''}))
+        model = {k: m[k] for k in ('url', 'revision', 'action_space', 'action_dim', 'control_hz', 'max_horizon')}
+        # An LLM is identified by its name, as the Router's typed LLM descriptor carries it.
+        out.append((m['name'], model | ({'model_type': 'llm', 'name': m['name']} if llm else {'subfolder': ''})))
     return out
 
 
@@ -61,6 +95,31 @@ def assignment(folder):
     a = state['assignment']
     return {**a, 'runs': [{**r, 'state': 'finished' if r['id'] in state['finished'] else r['state']}
                           for r in a['runs']]}
+
+
+def finished_runs(root):
+    """Policy name -> runs it finished, over the offline evals in root."""
+    counts = {}
+    for path in Path(root).glob(PREFIX + '*/' + STATE):
+        try:
+            state = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        for run_id in state.get('finished', []):
+            name = state.get('policies', {}).get(run_id, {}).get('name')
+            if name:
+                counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def least_tested_pair(choices, root):
+    """The pair whose policies have finished the fewest runs (ties at random), so every one gets tried."""
+    counts = finished_runs(root)
+    pairs = list(itertools.combinations(choices, 2))
+    random.shuffle(pairs)
+    pair = list(min(pairs, key=lambda p: (max(counts.get(n, 0) for n, _ in p), sum(counts.get(n, 0) for n, _ in p))))
+    random.shuffle(pair)  # which one is A stays random
+    return pair
 
 
 class OfflineAPI:
@@ -93,8 +152,14 @@ class OfflineAPI:
             raise RuntimeError('Offline mode runs Open evals with the local Policy Server only')
         choices = policies(self.server_config, self.config)
         if len(choices) < 2:
-            raise ev.NoAssignment('No pair available offline: the Policy Server config needs two local policies')
-        picked = random.sample(choices, 2)
+            if HARNESS_ONLY:
+                raise ev.NoAssignment('No pair available: the Policy Server config needs two Claude harness '
+                                      'policies (claude-*-show-harness, -uni-agent, -amp1-basic or -orah) for '
+                                      'this robot, and the Anthropic API key')
+            raise ev.NoAssignment('No pair available offline: the Policy Server config needs two local policies'
+                                  + (' (LLM policies count only with their provider\'s API key)' if INCLUDE_LLM else ''))
+        # The Harness Eval Station is for checking that every harness runs: least-tested pair first.
+        picked = least_tested_pair(choices, self.root) if HARNESS_ONLY else random.sample(choices, 2)
         eid = PREFIX + secrets.token_hex(12)
         runs = [{'id': 'run_' + secrets.token_hex(16), 'side': side, 'state': 'assigned', 'plans': 0} for side in 'AB']
         a = {'id': eid, 'robot_id': body['robot_id'], 'track': 'open',
@@ -108,7 +173,10 @@ class OfflineAPI:
         save_state(self.root / eid, {'assignment': a, 'finished': [],
                                      'policies': {r['id']: {'name': name, 'model': model}
                                                   for r, (name, model) in zip(runs, picked)}})
-        print(f'Offline: picked 2 of {len(choices)} local policies at random.', flush=True)
+        if HARNESS_ONLY:
+            print(f'Offline: picked the 2 least-tested of {len(choices)} harness policies.', flush=True)
+        else:
+            print(f'Offline: picked 2 of {len(choices)} local policies at random.', flush=True)
         return a
 
 

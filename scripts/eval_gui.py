@@ -8,7 +8,17 @@ It starts and stops the local Policy Server itself, keeps the LLM API keys in lo
 (set and verified from the Setup page), and records with scripts/record_evals.py. Scoring and
 Submit/Discard reuse scripts/review_evals.py. Bound to 127.0.0.1 only.
 Offline mode (--offline, or the switch in the header) needs no internet: scripts/offline_router.py
-picks two local policies at random instead of the Router, and nothing is uploaded.
+picks two local policies at random instead of the Router, and nothing is uploaded. With
+--offline-llms it also picks the Policy Server's LLM policies that have an API key here (for example
+the harness-bench harnesses, which the Router does not register); those need the internet for their
+model calls, and the keys are checked as online.
+
+Harness Eval Station (--harness): the same window for the robot agent harnesses only. It runs
+offline, and each eval picks two harness policies (<llm>-show-harness, -uni-agent, -amp1-basic,
+-orah) from the Policy Server config, never a VLA or another LLM policy:
+
+  .venv/bin/python scripts/eval_gui.py --harness --config configs/robot.so101.yaml \
+      --server-config configs/local-runtime-so101-harness.yaml
 """
 import argparse
 import asyncio
@@ -142,6 +152,21 @@ class ClientWarnings(logging.Handler):
             S.set_run(message=f'⚠ {msg}: the arm may not be at its start pose. Check it before the next run.')
 
 
+def mosaic(images):
+    """Harness Eval Station live view: the top camera on the left, the other (wrist) cameras stacked on the right."""
+    top = Image.fromarray(np.asarray(images[TOP], dtype=np.uint8)).resize((640, 480))
+    others = [n for n in CONFIG.cameras if n != TOP and n in images]
+    if not others:
+        return np.asarray(top)
+    out = Image.new('RGB', (960, 480))
+    out.paste(top, (0, 0))
+    h = 480 // len(others)
+    for i, name in enumerate(others):
+        tile = Image.fromarray(np.asarray(images[name], dtype=np.uint8)).resize((round(h * 4 / 3), h))
+        out.paste(tile, (640 + (320 - tile.width) // 2, i * h))
+    return np.asarray(out)
+
+
 def jpeg(rgb, width=None, quality=80):
     img = Image.fromarray(np.asarray(rgb, dtype=np.uint8))
     if width and img.width > width:
@@ -220,7 +245,13 @@ def gpu_apps():
     return apps
 
 
+#: A harness thinks for minutes before a move; a shorter Client deadline ends its run first.
+HARNESS_DEADLINE_MS = 600000
+
+
 def check_gpu():
+    if offline.HARNESS_ONLY:
+        return S.set_check('gpu', 'ok', 'Not needed: the harnesses run on the CPU and call their model APIs')
     S.set_check('gpu', 'running', 'Looking at the GPU…')
     if not shutil.which('nvidia-smi'):  # LOCAL PATCH: Mac rig, models run remotely (Hopper via Tailscale)
         return S.set_check('gpu', 'ok', 'No local GPU: models run remotely')
@@ -292,6 +323,12 @@ def check_arms():
             return S.set_check('arms', 'fail', 'Connect the arm’s USB cable first' if so101() else 'Bring CAN up first')
     if so101():
         return check_so101_arm()
+    missing = [side for side in ('left', 'right') if not CONFIG.adapter_config.get(f'{side}_gripper_limits')]
+    if missing:  # the YAM adapter refuses to start without them, but only once an eval has begun
+        return S.set_check('arms', 'fail', 'Gripper calibration missing for the ' + ' and '.join(missing) + ' arm: run '
+                           + '  then  '.join(f"scripts/calibrate_yam_gripper.py --side {side} --channel "
+                                             f"{CONFIG.adapter_config.get(f'{side}_channel')}" for side in missing)
+                           + f' and copy the values into {ARGS.config}.')
     S.set_check('arms', 'running', 'Asking every motor to answer (no power to the motors)…')
     try:
         from i2rt.motor_drivers.motor_check import run_startup_checks
@@ -418,17 +455,20 @@ def check_cameras():
 
 
 def offline_policies():
-    return offline.policies(ARGS.server_dir / ARGS.server_config, CONFIG)
+    return offline.policies(ARGS.server_dir / ARGS.server_config, CONFIG, keys=KEYS)
 
 
 def check_router():
+    if offline.HARNESS_ONLY:  # the fake local router: which harnesses it can pair
+        return check_local_router()
     if OFFLINE[0]:
         names = [name for name, _ in offline_policies()]
         if len(names) < 2:
             return S.set_check('router', 'fail', f'Offline mode needs two local policies in {ARGS.server_config}; '
                                                  f"found {', '.join(names) or 'none'}")
+        llms = ' LLM policies call their APIs over the internet.' if offline.INCLUDE_LLM else ''
         return S.set_check('router', 'ok', f"Offline: not used. Each eval picks 2 of {len(names)} local policies "
-                                           f"at random ({', '.join(names)}). Nothing is uploaded.")
+                                           f"at random ({', '.join(names)}). Nothing is uploaded.{llms}")
     S.set_check('router', 'running', 'Contacting the Router…')
     api = offline.RealEvalAPI(CONFIG)
     try:
@@ -495,8 +535,56 @@ def claude_login():
     return True, 'works'
 
 
+def check_local_router():
+    """Harness Eval Station: the local stand-in for the Router, and the harnesses it pairs."""
+    path = ARGS.server_dir / ARGS.server_config
+    try:  # every harness in the config for this robot, whether or not its key is set
+        listed = [n for n, _ in offline.policies(path, CONFIG, keys={'anthropic': 'listing'})]
+    except Exception as e:
+        return S.set_check('router', 'fail', f'Cannot read {path}: {e}')
+    if len(listed) < 2:
+        return S.set_check('router', 'fail', f"Needs two Claude harness policies for {CONFIG.robot_type} in "
+                                             f"{ARGS.server_config}; found {', '.join(listed) or 'none'}.")
+    runs = offline.finished_runs(Path(CONFIG.evaluation_dir).resolve())
+    tried = ', '.join(f'{n} ({runs.get(n, 0)} runs)' for n in listed)
+    if not KEYS.get('anthropic'):
+        return S.set_check('router', 'fail', f'Ready to pair {len(listed)} harnesses once the Anthropic API key '
+                                             f'is set: {tried}.')
+    S.set_check('router', 'ok', f'Local only. Each eval pairs the 2 least-tested of {len(listed)} harnesses: {tried}.')
+
+
+def check_harness_keys():
+    """Harness Eval Station: the one key that matters is Anthropic's, for the harnesses' Claude models.
+
+    The harnesses call the Claude API themselves, so they need an API key: a Claude Code (subscription)
+    login is only for Claude Code, and here it writes the review feedback.
+    """
+    S.set_check('keys', 'running', 'Checking the Anthropic API key…')
+    label, key = PROVIDERS['anthropic'][0], KEYS.get('anthropic', '')
+    CLAUDE_LOGIN[0] = False
+    if key:
+        ok, msg = verify_key('anthropic', key)
+        source = 'API key'
+    else:
+        login, _ = claude_login()
+        CLAUDE_LOGIN[0] = login
+        ok, source = False, 'Claude Code login' if login else ''
+        msg = ('missing: the harnesses need an API key (the Claude Code login only writes the review feedback)'
+               if login else 'missing')
+    (KEY_OK.add if ok else KEY_OK.discard)('anthropic')
+    with S.lock:
+        S.keys = [{'provider': 'anthropic', 'label': label, 'ok': ok, 'msg': msg, 'source': source}]
+        S.touch()
+    check_local_router()  # its pairing depends on the key
+    if not ok:
+        return S.set_check('keys', 'fail', f'Anthropic API key {msg}.')
+    S.set_check('keys', 'ok', 'Key works. The harnesses call the Claude API with it over the internet.')
+
+
 def check_keys():
-    if OFFLINE[0]:
+    if offline.HARNESS_ONLY:
+        return check_harness_keys()
+    if OFFLINE[0] and not (offline.INCLUDE_LLM or offline.HARNESS_ONLY):
         with S.lock:
             S.keys = []
             S.touch()
@@ -535,6 +623,8 @@ def check_keys():
 
 def save_keys(new):
     """Write changed keys to the keys file (owner-only), keeping any other lines in it."""
+    if offline.HARNESS_ONLY:  # the Harness Eval Station takes the Anthropic key only
+        new = {k: v for k, v in new.items() if k == 'anthropic'}
     path = ARGS.llm_keys
     names = {var for _, var in PROVIDERS.values()}
     lines = [ln for ln in (path.read_text().splitlines() if path.exists() else [])
@@ -640,15 +730,18 @@ class Preview:
         return True
 
     def loop(self):
-        cam = None
+        cams = {}
         try:
-            cam = open_camera(TOP)
+            # The Harness Eval Station shows every camera; the plain station the top one.
+            for name in (CONFIG.cameras if offline.HARNESS_ONLY else [TOP]):
+                cams[name] = open_camera(name)
             while not self.stop_event.is_set():
-                S.push_frame(cam.read())
+                frames = {name: cam.read() for name, cam in cams.items()}
+                S.push_frame(mosaic(frames) if offline.HARNESS_ONLY else frames[TOP])
         except Exception as e:
-            print(f'Top camera preview stopped: {e}')
+            print(f'Camera preview stopped: {e}')
         finally:
-            if cam is not None:
+            for cam in cams.values():
                 try:
                     cam.close()
                 except Exception:
@@ -765,7 +858,7 @@ def install_hooks():
         obs = read(robot, step, phase)
         S.last_obs = obs
         if TOP in obs.images:
-            S.push_frame(obs.images[TOP])
+            S.push_frame(mosaic(obs.images) if offline.HARNESS_ONLY else obs.images[TOP])
         S.run['step'] = step
         S.version += 1
         return obs
@@ -947,7 +1040,8 @@ def index():
 @app.get('/api/config')
 def config_info():
     return {'scene': CONFIG.scene, 'evaluator': CONFIG.evaluator, 'max_steps': CONFIG.max_trial_steps,
-            'cameras': list(CONFIG.cameras), 'robot': CONFIG.robot_type, 'institution': CONFIG.institution}
+            'cameras': list(CONFIG.cameras), 'robot': CONFIG.robot_type, 'institution': CONFIG.institution,
+            'harness': offline.HARNESS_ONLY}
 
 
 @app.post('/api/check/{name}')
@@ -977,6 +1071,8 @@ def set_keys(body: dict):
 def set_offline(body: dict):
     if recording():
         raise HTTPException(409, 'An evaluation is running')
+    if offline.HARNESS_ONLY and not body.get('on'):
+        raise HTTPException(409, 'Harness evaluations run offline only: the Router does not know the harnesses')
     OFFLINE[0] = bool(body.get('on'))
     with S.lock:
         S.touch()
@@ -1008,6 +1104,9 @@ def start_eval(form: dict):
         raise HTTPException(409, 'An evaluation is already running')
     if not form.get('resume') and not form.get('instruction', '').strip():
         raise HTTPException(400, 'Please type the task instruction')
+    if offline.HARNESS_ONLY and CONFIG.deadline_ms < HARNESS_DEADLINE_MS:
+        raise HTTPException(400, f'Set deadline_ms: {HARNESS_DEADLINE_MS} (or more) in {ARGS.config}: a harness may '
+                                 f'think for minutes, and {CONFIG.deadline_ms} ms ends its run')
     if CONFIG.recording and not shutil.which('ffmpeg'):
         raise HTTPException(400, 'ffmpeg is not installed, and recording needs it: sudo apt install ffmpeg')
     PREVIEW.stop()
@@ -1216,7 +1315,8 @@ def video(eid: str, run_id: str, cam: str):
 def snapshot():
     with S.lock:
         return {'checks': S.checks, 'run': dict(S.run), 'prompt': S.prompt, 'log': list(S.log)[-200:],
-                'recording': recording(), 'thumbs': sorted(S.thumbs), 'keys': S.keys, 'offline': OFFLINE[0], 'preview': bool(PREVIEW.thread and PREVIEW.thread.is_alive())}
+                'recording': recording(), 'thumbs': sorted(S.thumbs), 'keys': S.keys, 'offline': OFFLINE[0],
+                'harness': offline.HARNESS_ONLY, 'preview': bool(PREVIEW.thread and PREVIEW.thread.is_alive())}
 
 
 @app.websocket('/ws')
@@ -1248,7 +1348,9 @@ async def poll_server():
 @contextlib.asynccontextmanager
 async def lifespan(app):
     task = asyncio.get_running_loop().create_task(poll_server())
-    threading.Thread(target=check_keys, daemon=True).start()
+    # Harness Eval Station: every check only reads (no motor power, no GPU), so run them all at launch, which
+    # also starts the Policy Server. The plain station waits for "Run all checks", as its server takes the GPU.
+    threading.Thread(target=run_all_checks if offline.HARNESS_ONLY else check_keys, daemon=True).start()
     yield
     task.cancel()
     await asyncio.to_thread(shutdown)
@@ -1270,18 +1372,28 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--config', default=str(CLIENT / 'configs/robot.so101.yaml'))
     p.add_argument('--server-dir', type=Path, default=CLIENT.parent / 'colosseum-policy-server')
-    p.add_argument('--server-config', default='configs/local-runtime-so101.yaml',
-                   help='Policy Server config, relative to --server-dir or to this client folder')
+    p.add_argument('--server-config', default=None,
+                   help='Policy Server config, relative to --server-dir or to this client folder (default '
+                        'configs/local-runtime-so101.yaml; with --harness configs/local-runtime-<robot>-harness.yaml)')
     p.add_argument('--llm-keys', type=Path, default=CLIENT / 'local/llm-keys.env')
     p.add_argument('--claude-env', type=Path, default=CLIENT / 'local/claude-account.env',
                    help='env for the Claude Code login, used for Claude when no Anthropic key is saved')
     p.add_argument('--port', type=int, default=8770)
     p.add_argument('--offline', action='store_true', help='start in offline mode (no Router, nothing uploaded)')
+    p.add_argument('--offline-llms', action='store_true',
+                   help='offline mode also picks the LLM policies with an API key here (they need the internet)')
+    p.add_argument('--harness', action='store_true',
+                   help='Harness Eval Station: offline, and each eval pairs two robot agent harnesses only')
     ARGS = p.parse_args()
+    CONFIG = RobotClientConfig.from_yaml(ARGS.config)
+    if ARGS.server_config is None:
+        ARGS.server_config = (f'configs/local-runtime-{CONFIG.robot_type}-harness.yaml' if ARGS.harness
+                              else 'configs/local-runtime-so101.yaml')
     if not (ARGS.server_dir / ARGS.server_config).exists() and (CLIENT / ARGS.server_config).exists():
         ARGS.server_config = str((CLIENT / ARGS.server_config).resolve())
-    OFFLINE[0] = ARGS.offline
-    CONFIG = RobotClientConfig.from_yaml(ARGS.config)
+    OFFLINE[0] = ARGS.offline or ARGS.harness
+    offline.INCLUDE_LLM = ARGS.offline_llms
+    offline.HARNESS_ONLY = ARGS.harness
     CLAUDE_ENV = source_env(ARGS.claude_env)
     env = source_env(ARGS.llm_keys)
     KEYS.update({p: env[var] for p, (_, var) in PROVIDERS.items() if env.get(var)})
@@ -1293,7 +1405,7 @@ def main():
     os.chdir(CLIENT)
     sys.stdout, sys.stderr = Tee(sys.stdout), Tee(sys.stderr)
     install_hooks()
-    print(f'Eval station: open http://127.0.0.1:{ARGS.port}  (Ctrl-C here stops it and the Policy Server)')
+    print(f"{'Harness eval' if ARGS.harness else 'Eval'} station: open http://127.0.0.1:{ARGS.port}  (Ctrl-C here stops it and the Policy Server)")
     uvicorn.run(app, host='127.0.0.1', port=ARGS.port, log_level='warning')
 
 
