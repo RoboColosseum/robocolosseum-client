@@ -35,17 +35,17 @@ def gui(tmp_path, monkeypatch, key_server):
     monkeypatch.setattr(module, 'S', module.State())
     monkeypatch.setattr(module, 'KEYS', {'openai': 'local-key'})
     monkeypatch.setattr(module, 'KEY_OK', {'openai'})
-    monkeypatch.setattr(module, 'KEY_SERVER', [])
+    monkeypatch.setattr(module, 'KEY_SERVER', {})
     monkeypatch.setattr(module, 'CLAUDE_LOGIN', [True])
     monkeypatch.setattr(module, 'OFFLINE', [False])
     return module
 
 
-def serve(gui, monkeypatch, status, error='', vla=True, central=True):
+def serve(gui, monkeypatch, status, error='', vla=True, central=True, dream=None):
     config = [{'name': name, 'model_type': 'llm'} for name in status] + [{'name': 'act'}] * vla
     (gui.ARGS.server_dir / 'server.yaml').write_text(yaml.safe_dump(
         {'models': config, **({'key_server': {'url': 'http://keys:9180'}} if central else {})}))
-    monkeypatch.setattr(gui.key_server, 'model_status', lambda *a: (status, error))
+    monkeypatch.setattr(gui.key_server, 'model_status', lambda *a: (status, dream, error))
 
 
 # ---- which providers the Router is offered
@@ -120,18 +120,43 @@ def test_without_the_section_local_keys_are_used(gui, monkeypatch):
 
 # ---- asking the Policy Server's command
 @pytest.mark.parametrize('stdout, stderr, expected', [
-    ('noise\n' + json.dumps({'models': models(gpt='enabled')}), '', (models(gpt='enabled'), '')),
-    (json.dumps({'error': 'no route'}), '', ({}, 'no route')),
-    ('', 'No module named colosseum_policy_server.key_status', ({}, 'update the Policy Server: it cannot say which keys are enabled')),
-    ('garbage', '', ({}, 'the key server check gave no usable answer'))])
+    ('noise\n' + json.dumps({'models': models(gpt='enabled')}), '', (models(gpt='enabled'), None, '')),
+    (json.dumps({'error': 'no route', 'models': models(gpt='unreachable'),
+                 'vla_models': {'dream-1': {'provider': 'dream', 'status': 'unreachable'}}}), '',
+     (models(gpt='unreachable'), 'unreachable', 'no route')),
+    (json.dumps({'error': 'no route'}), '', ({}, None, 'no route')),
+    ('', 'No module named colosseum_policy_server.key_status', ({}, None, 'update the Policy Server: it cannot say which keys are enabled')),
+    ('garbage', '', ({}, None, 'the key server check gave no usable answer'))])
 def test_command_output(key_server, monkeypatch, stdout, stderr, expected):
     monkeypatch.setattr(key_server.subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout=stdout, stderr=stderr))
     assert key_server.model_status('.', 'c.yaml') == expected
 
 
-@pytest.mark.parametrize('key, status', [('dream-key', 'ok'), ('', 'fail')])
-def test_dream_key_is_still_checked_on_the_station(gui, monkeypatch, key, status):
-    serve(gui, monkeypatch, models(gpt='enabled', gemini='no_key'))
+# ---- this station's own keys
+def test_own_key_is_used_only_where_the_key_server_has_none(gui, monkeypatch):
+    monkeypatch.setattr(gui, 'KEYS', {'openai': 'my-gpt', 'google': 'my-gemini', 'openrouter': 'my-router'})
+    monkeypatch.setattr(gui, 'verify_key', lambda provider, key: (True, 'works'))
+    serve(gui, monkeypatch, models(gpt='enabled', gemini='paused', kimi='no_key'))
+    gui.check_keys()
+    assert gui.trial_credentials() == ({'openai': 'from-key-server', 'moonshot': 'my-router'}, {})
+    check = gui.S.checks['keys']
+    assert check['status'] == 'ok' and GEMINI in check['detail'] and KIMI not in check['detail']
+
+
+@pytest.mark.parametrize('works', [True, False])
+def test_own_keys_are_used_while_the_key_server_is_unreachable(gui, monkeypatch, works):
+    monkeypatch.setattr(gui, 'verify_key', lambda provider, key: (works, 'works' if works else 'rejected'))
+    serve(gui, monkeypatch, models(gpt='unreachable', gemini='unreachable'), 'no route')
+    gui.check_keys()
+    assert gui.S.checks['keys']['status'] == ('ok' if works else 'fail')
+    assert gui.trial_credentials() == ({'openai': 'local-key'} if works else {}, {})
+
+
+@pytest.mark.parametrize('central, key, status, source', [
+    ('enabled', '', 'ok', 'Key server'), ('no_key', 'dream-key', 'ok', 'API key'), ('no_key', '', 'fail', 'Key server'),
+    ('paused', 'dream-key', 'fail', 'Key server'), (None, 'dream-key', 'ok', 'API key'), (None, '', 'fail', 'Key server')])
+def test_dream_key_comes_from_the_key_server_or_the_station(gui, monkeypatch, central, key, status, source):
+    serve(gui, monkeypatch, models(gpt='enabled', gemini='no_key'), dream=central)
     config = yaml.safe_load((gui.ARGS.server_dir / 'server.yaml').read_text())
     config['models'].append({'name': 'dream-1', 'model_type': 'vla', 'backend_options': {'backend': 'dreamlabs'}})
     (gui.ARGS.server_dir / 'server.yaml').write_text(yaml.safe_dump(config))
@@ -139,6 +164,16 @@ def test_dream_key_is_still_checked_on_the_station(gui, monkeypatch, key, status
     monkeypatch.setattr(gui, 'verify_key', lambda provider, key: (provider == 'dream', 'works'))
     gui.check_keys()
     assert gui.S.checks['keys']['status'] == status
-    assert {row['provider']: row['ok'] for row in gui.S.keys} == {
-        'openai': True, 'google': False, 'dream': bool(key)}
-    assert set(gui.trial_credentials()[0]) == {'openai'}
+    row = next(row for row in gui.S.keys if row['provider'] == 'dream')
+    assert (row['ok'], row['source']) == (status == 'ok', source)
+    assert set(gui.trial_credentials()[0]) == {'openai'}  # never sent by the Client
+
+
+def test_a_refused_station_is_not_hidden_by_its_own_dream_key(gui, monkeypatch):
+    serve(gui, monkeypatch, {}, 'refused this device')
+    (gui.ARGS.server_dir / 'server.yaml').write_text(yaml.safe_dump({'key_server': {}, 'models': [
+        {'name': 'dream-1', 'backend_options': {'backend': 'dreamlabs'}}]}))
+    monkeypatch.setattr(gui, 'KEYS', {'dream': 'dream-key'})
+    monkeypatch.setattr(gui, 'verify_key', lambda *a: (True, 'works'))
+    gui.check_keys()
+    assert gui.S.checks['keys']['status'] == 'fail' and 'refused this device' in gui.S.checks['keys']['detail']

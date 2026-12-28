@@ -483,12 +483,12 @@ PROVIDERS = {'openai': ('OpenAI · GPT', 'OPENAI_API_KEY'), 'xai': ('xAI · Grok
 # Older names still read from the keys file (the Gemini key used to be saved as GOOGLE_API_KEY).
 KEY_ALIASES = {'GEMINI_API_KEY': ('GOOGLE_API_KEY',)}
 # Keys the Client hands to the Policy Server per trial (llm_api_keys). The Dream key is not one: the
-# Policy Server's Dream SDK reads it itself, from DREAM_API_KEY or ~/.dreamlabs/credentials.
+# Policy Server gets it from the key server, or its Dream SDK reads DREAM_API_KEY or ~/.dreamlabs/credentials.
 LLM_PROVIDERS = ('openai', 'xai', 'anthropic', 'google', 'openrouter')
 DREAM_CREDENTIALS = Path.home() / '.dreamlabs/credentials'
 KEYS = {}        # provider -> key, loaded from --llm-keys
 KEY_OK = set()   # providers whose key passed the last verification
-KEY_SERVER = []  # providers to offer the Router whose keys the Policy Server fetches from the key server
+KEY_SERVER = {}  # with a key server: provider to offer the Router -> this station's key, or a placeholder
 CLAUDE_LOGIN = [False]  # Claude runs on the Claude Code login (no Anthropic key saved) and it works
 
 
@@ -571,41 +571,49 @@ def key_server_config():
 
 
 def check_key_server():
-    """Keys check for a Policy Server that fetches them: the Client's own keys play no part in its trials.
-    Only providers with an enabled key are offered to the Router."""
-    models, error = key_server.model_status(ARGS.server_dir, ARGS.server_config)
-    KEY_SERVER[:] = key_server.offered(models)
+    """Keys check for a Policy Server that fetches them. A provider without a key there, or with the key server
+    unreachable, uses this station's key if it works. Only providers with a usable key are offered to the Router."""
+    models, dream, error = key_server.model_status(ARGS.server_dir, ARGS.server_config)
     KEY_OK.clear()
     CLAUDE_LOGIN[0] = False  # for trials; the review feedback falls back to the login by itself
     status = {m['provider']: m['status'] for m in models.values()}
-    label = {p: PROVIDERS[p][0].replace(' (optional)', '') if p in PROVIDERS else p.title() for p in status}
-    rows = [{'provider': p, 'label': label[p], 'ok': s == 'enabled', 'msg': key_server.STATUS.get(s, s),
-             'source': 'Key server'} for p, s in status.items()]
-    problems = [f'Key server: {error}'] if error else []
-    if 'dream' in needed_providers():  # the Dream SDK reads its key on this station, not from the key server
-        key = KEYS.get('dream', '')
-        ok, msg = verify_key('dream', key) if key else (False, 'missing')
-        rows.append({'provider': 'dream', 'label': PROVIDERS['dream'][0], 'ok': ok, 'msg': msg,
-                     'source': 'API key' if key else ''})
-        if not ok:
-            problems.append(f"{PROVIDERS['dream'][0]} key {msg}")
+    needs_dream = 'dream' in needed_providers()
+    if needs_dream:
+        status['dream'] = dream or 'no_key'  # an older Policy Server uses only this station's key
+    rows, local = [], {}
+    for p, s in status.items():
+        ok, msg, source = s == 'enabled', key_server.STATUS.get(s, s), 'Key server'
+        if s in key_server.LOCAL and KEYS.get(p):
+            ok, works = verify_key(p, KEYS[p])
+            msg, source = f"{works} ({msg})", 'API key'
+            if ok:
+                local[p] = KEYS[p]
+        rows.append({'provider': p, 'label': PROVIDERS[p][0].replace(' (optional)', '') if p in PROVIDERS else p.title(),
+                     'ok': ok, 'msg': msg, 'source': source})
+    KEY_SERVER.clear()
+    KEY_SERVER.update(key_server.credentials(models, local))
     with S.lock:
         S.keys = rows
         S.touch()
+    # An unreachable key server is no problem while this station's own keys work. One that refuses this station is.
+    problems = [f'Key server: {error}'] if error and not (local and 'unreachable' in status.values()) else []
+    problems += [f"{r['label']} key: {r['msg']}" for r in rows if r['provider'] == 'dream' and not r['ok']]
     if problems:
         return S.set_check('keys', 'fail', 'Please check your keys: ' + '; '.join(problems) + '.')
-    off = key_server.left_out(models)
-    left_out = f" Left out of evaluations, no enabled key: {', '.join(off)}." if off else ''
+    off = key_server.left_out(key_server.with_local(models, local))
+    left_out = f" Left out of evaluations, no usable key: {', '.join(off)}." if off else ''
     if models and not KEY_SERVER:
-        return S.set_check('keys', 'fail', 'No LLM key is enabled on the key server.' + left_out)
-    S.set_check('keys', 'ok', ('Keys come from the key server.' if models else
-                               'Not needed by these policies (no cloud LLM).') + left_out)
+        return S.set_check('keys', 'fail', 'No LLM key is enabled on the key server or works on this station.' + left_out)
+    if not status:
+        return S.set_check('keys', 'ok', 'Not needed by these policies.')
+    own = f" This station's own key is used for: {', '.join(r['label'] for r in rows if r['provider'] in local)}." if local else ''
+    S.set_check('keys', 'ok', (f'Key server: {error}.' if error else 'Keys come from the key server.') + own + left_out)
 
 
 def trial_credentials():
     """The LLM keys and account logins to offer for a recording."""
     if key_server_config() is not None:
-        return {p: key_server.PLACEHOLDER for p in KEY_SERVER}, {}
+        return dict(KEY_SERVER), {}
     return ({p: KEYS[p] for p in KEY_OK if p in KEYS and p in LLM_PROVIDERS},
             {'anthropic': 'claude-code'} if CLAUDE_LOGIN[0] else {})
 
@@ -1019,7 +1027,7 @@ def record_thread(form):
             print(f'Key server check failed: {type(e).__name__}: {e}')
         if not KEY_SERVER and not vla_policies():
             HW.release()
-            return S.set_run(phase='error', message='Not started: no LLM key is enabled on the key server.')
+            return S.set_run(phase='error', message='Not started: no LLM key is enabled on the key server or works on this station.')
     keys, logins = trial_credentials() if llm_policies() else ({}, {})
     config = replace(CONFIG, track='open', instruction=form.get('instruction', '').strip(),
                      scene=form.get('scene', '').strip() or CONFIG.scene,

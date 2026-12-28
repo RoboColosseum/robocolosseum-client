@@ -8,6 +8,8 @@ All notable changes are listed here. See `VERSIONING.md` for the versioning rule
 - Eval GUI: when the Policy Server config has a `key_server` section, the Keys check asks the key server instead of
   needing each provider's key on this station. The Router is only offered providers whose key is enabled there, checked
   again at the start of each evaluation.
+- Eval GUI: Dream-1's key can come from the key server. Where the key server has no key, or cannot be reached, a working
+  key on this station is used. A paused key is not replaced. Needs the matching Policy Server.
 
 ## v1.0.1 — 2026-12-17
 
