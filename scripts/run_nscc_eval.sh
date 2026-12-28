@@ -33,6 +33,8 @@
 #   --robot-config FILE          client config, relative to --client-dir
 #                                (default: configs/robot.<embodiment>.yaml)
 # Environment: TS_HOST (default colosseum-<embodiment>).
+# If this station fetches its configs with colosseum-sync, they do not change while this script or the programs it
+# started run. An update waits until they have ended.
 # LLM keys: entered and checked on the GUI's Setup page (kept in robocolosseum-client/local/llm-keys.env).
 # Logs: robocolosseum-client/local/logs/nscc-<embodiment>/
 set -eo pipefail
@@ -56,6 +58,7 @@ SERVER_CONFIG=""
 ROBOT_CONFIG=""
 WAIT=300
 USE_SAM3=1
+ARGS=("$@")
 CLIENT_DIR=$(dirname "$SCRIPT_DIR")
 POLICY_DIR="$(dirname "$CLIENT_DIR")/robocolosseum-policy-server"
 while [ $# -gt 0 ]; do
@@ -79,6 +82,18 @@ while [ $# -gt 0 ]; do
 done
 [ "$MIXED" -eq 0 ] || [ "$OFFLINE" -eq 0 ] \
     || die "--mixed-open and --offline cannot be combined (remote inference goes through the Router)"
+
+# Start again through `colosseum-sync launch`, before any config is read. It holds a lock that keeps config updates out,
+# and first undoes an update that a power cut left half done. Stations without config sync, or with a version that has no
+# `launch` yet, go on as they are.
+SYNC=$HOME/.local/bin/colosseum-sync
+if [ -z "${RUN_NSCC_EVAL_LOCKED:-}" ] && [ -x "$SYNC" ]; then
+    if grep -q '^def launch(' "$SYNC"; then
+        RUN_NSCC_EVAL_LOCKED=1 exec "$SYNC" launch bash "$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")" "${ARGS[@]}"
+    fi
+    echo "WARNING: this station's colosseum-sync is too old to keep configs from changing during an evaluation. Install it again."
+fi
+unset RUN_NSCC_EVAL_LOCKED
 
 # Ports and model order match the NSCC job's MODELS (robocolosseum-host/nscc_pbs_remote_inference/README.md).
 # Both jobs run SAM3 as a sixth family on the port after the five VLAs; it needs no relay.
