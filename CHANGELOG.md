@@ -12,7 +12,9 @@ All notable changes are listed here. See `VERSIONING.md` for the versioning rule
   key on this station is used. A paused key is not replaced. Needs the matching Policy Server.
 - `scripts/finish_yam_setup.sh`: one-time system setup for a YAM station that uses a uv `.venv` (CAN and RealSense udev rules, I2RT SDK).
 - `scripts/run_nscc_eval.sh`: starts the relays to the VLAs hosted on NSCC, the local Policy Server and the eval GUI.
-  On a station with config sync, the config files cannot change while it runs.
+- On a station with config sync, the config files cannot change while an evaluation runs, however it was started: `run_nscc_eval.sh`,
+  the eval GUI, `record_evals.py`, `colosseum-robot`, `colosseum-rover-ui` and `local_check` hold colosseum-sync's lock, and an
+  update that a power cut left half done is undone before they read a config. Nothing changes on other computers.
 
 ## v1.0.1 — 2026-12-17
 

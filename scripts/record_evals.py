@@ -19,6 +19,7 @@ from pathlib import Path
 
 import colosseum_client.evaluation as ev
 import colosseum_client.lerobot_export as lx
+from colosseum_client.config_lock import hold_configs
 from colosseum_client.robot_config import RobotClientConfig
 
 
@@ -67,6 +68,7 @@ def main():
     a = p.parse_args()
     if a.resume and a.instruction is not None:
         p.error('--instruction starts a new eval; do not combine it with --resume')
+    hold_configs()
     config = RobotClientConfig.from_yaml(a.config)
     config = replace(config, track='open', **{k: getattr(a, k) for k in ('instruction', 'scene', 'evaluator')
                                                if getattr(a, k) is not None})

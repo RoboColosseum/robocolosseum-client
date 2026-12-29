@@ -49,6 +49,7 @@ import record_evals  # noqa: E402
 import review_evals as rv  # noqa: E402
 
 import colosseum_client.evaluation as ev  # noqa: E402
+from colosseum_client.config_lock import hold_configs  # noqa: E402
 from colosseum_client.robot_config import RobotClientConfig  # noqa: E402
 
 CAMS = rv.CAMS
@@ -1483,6 +1484,7 @@ def main():
     p.add_argument('--port', type=int, default=8770)
     p.add_argument('--offline', action='store_true', help='start in offline mode (no Router, nothing uploaded)')
     ARGS = p.parse_args()
+    hold_configs()
     if not (ARGS.server_dir / ARGS.server_config).exists() and (CLIENT / ARGS.server_config).exists():
         ARGS.server_config = str((CLIENT / ARGS.server_config).resolve())
     OFFLINE[0] = ARGS.offline

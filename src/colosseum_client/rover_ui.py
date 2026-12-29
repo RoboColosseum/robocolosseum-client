@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from . import evaluation
+from .config_lock import hold_configs
 from .navigation import FRONT_CAMERA, ROVER_TYPE
 from .robot_config import RobotClientConfig
 from .robots.earth_rover import make_link, use_shared_link
@@ -716,6 +717,7 @@ def main():
     parser.add_argument('--port', type=int, default=8770)
     parser.add_argument('--no-browser', action='store_true')
     args = parser.parse_args()
+    hold_configs()
     config = RobotClientConfig.from_yaml(args.config)
     if config.robot_type != ROVER_TYPE:
         print(f'Note: {config.robot_type} prompts are shown on the page too, but the live view is for the Earth Rover.', flush=True)

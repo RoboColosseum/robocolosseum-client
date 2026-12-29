@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from dataclasses import replace
 
+from .config_lock import hold_configs
 from .navigation import ROVER_TYPE
 from .robot_config import RobotClientConfig
 from .robot_runner import run_robot
@@ -36,6 +37,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.mixed_open and (args.track == 'fine-tuning' or args.inference_only or args.abort):
         parser.error('--mixed-open requires Open Track evaluation mode')
+    hold_configs()
     config = RobotClientConfig.from_yaml(args.config)
     overrides = {name: getattr(args, name) for name in ('instruction', 'scene', 'evaluator', 'country')
                  if getattr(args, name) is not None}

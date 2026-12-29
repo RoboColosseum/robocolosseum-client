@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import json
 
+from .config_lock import hold_configs
 from .evaluation import EvalAPI, api_url, select_task
 from .local_policy import LocalPolicyClient
 from .robot_config import RobotClientConfig
@@ -24,6 +25,7 @@ def main():
     parser.add_argument('--task-id')
     parser.add_argument('--prompt')
     args = parser.parse_args()
+    hold_configs()
     config = RobotClientConfig.from_yaml(args.config)
     run_check(config, run_id=args.run_id, task_id=args.task_id, prompt=args.prompt)
 
