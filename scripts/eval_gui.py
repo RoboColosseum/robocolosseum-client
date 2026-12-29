@@ -9,6 +9,8 @@ It starts and stops the local Policy Server itself, keeps the LLM API keys in lo
 Submit/Discard reuse scripts/review_evals.py. Bound to 127.0.0.1 only.
 Offline mode (--offline, or the switch in the header) needs no internet: scripts/offline_router.py
 picks two local policies at random instead of the Router, and nothing is uploaded.
+At start it deletes evals not touched for 7 days (--keep-days N; 0 keeps all), except those waiting
+for review, submission or upload.
 """
 import argparse
 import asyncio
@@ -47,6 +49,7 @@ import record_evals  # noqa: E402
 import review_evals as rv  # noqa: E402
 
 import colosseum_client.evaluation as ev  # noqa: E402
+from colosseum_client.eval_cleanup import KEEP_DAYS, clean_old_evals  # noqa: E402
 from colosseum_client.robot_config import RobotClientConfig  # noqa: E402
 
 CAMS = rv.CAMS
@@ -1277,7 +1280,11 @@ def main():
                    help='env for the Claude Code login, used for Claude when no Anthropic key is saved')
     p.add_argument('--port', type=int, default=8770)
     p.add_argument('--offline', action='store_true', help='start in offline mode (no Router, nothing uploaded)')
+    p.add_argument('--keep-days', type=int, default=KEEP_DAYS,
+                   help='at start, delete local evals not touched for this many days (default: %(default)s; 0: never)')
     ARGS = p.parse_args()
+    if ARGS.keep_days < 0:
+        p.error('--keep-days must be 0 or more')
     if not (ARGS.server_dir / ARGS.server_config).exists() and (CLIENT / ARGS.server_config).exists():
         ARGS.server_config = str((CLIENT / ARGS.server_config).resolve())
     OFFLINE[0] = ARGS.offline
@@ -1293,6 +1300,7 @@ def main():
     os.chdir(CLIENT)
     sys.stdout, sys.stderr = Tee(sys.stdout), Tee(sys.stderr)
     install_hooks()
+    clean_old_evals(rv.ROOT, ARGS.keep_days, cache=rv.CACHE, skip_upload=CONFIG.skip_upload)
     print(f'Eval station: open http://127.0.0.1:{ARGS.port}  (Ctrl-C here stops it and the Policy Server)')
     uvicorn.run(app, host='127.0.0.1', port=ARGS.port, log_level='warning')
 

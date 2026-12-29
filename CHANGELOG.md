@@ -2,6 +2,14 @@
 
 All notable changes are listed here. See `VERSIONING.md` for the versioning rules.
 
+## Unreleased
+
+### Added
+- Eval GUI: at start, local evaluations not touched for 7 days are deleted, except those waiting for review, submission or upload. `--keep-days N` changes the limit; 0 turns it off.
+
+### Impact on stations
+- **Old local evaluations are now deleted when the Eval GUI starts.** Copy recordings you want to keep out of `evaluation_dir`, or start with `--keep-days 0`.
+
 ## v1.0.1 — 2026-12-17
 
 First versioned baseline. No functional change from the previous `main`; this release adds the versioning policy and aligns the package version with the tag.
