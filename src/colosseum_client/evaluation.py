@@ -25,7 +25,7 @@ import httpx
 import numpy as np
 
 from . import colosseum_pb2 as pb
-from .adapters import make_robot
+from .adapters import config_for_model, make_robot
 from .diagnostics import read_observation, execute_robot_action_async, close_resources, ACTION_EXECUTION_SKIPPED
 from .client import ColosseumClient, ProtocolError
 from .recording import TrialRecorder, OptionalRecording
@@ -437,7 +437,7 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
             )
         else:
             prepare_recording()
-            robot = await robot_call(robot_factory, config)
+            robot = await robot_call(robot_factory, config_for_model(config))
             if config.test:
                 # Remote deployments carry no model spec; give the synthetic robot its real contract.
                 from .adapters import remote_test_contract
@@ -475,7 +475,8 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                 if 'depth' in getattr(client, 'observation_extras', ()):
                     # Only sent to the local Policy Server; recordings stay RGB.
                     factory_options['depth'] = True
-                robot = await robot_call(robot_factory, config, **factory_options)
+                # Per-model adapter settings (adapter_config.model_overrides), e.g. step limits.
+                robot = await robot_call(robot_factory, config_for_model(config, client.model), **factory_options)
                 prepare_trial = getattr(robot, 'prepare_for_trial', None)
                 if prepare_trial is not None:
                     if not execute_action:
@@ -519,7 +520,8 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                                          if local_mode and native_mode == 'eef_delta_pose'
                                          else 'post_ik_sent_joint_commands' if eef_control
                                          else 'policy_targets'),
-                    'joint_max_step': config.adapter_config.get('joint_max_step')})
+                    'joint_max_step': config_for_model(config, client.model if local_mode else None)
+                                      .adapter_config.get('joint_max_step')})
                 record_cameras = trial_cameras(config, task)
                 print(f"Recording cameras: {record_cameras} (Router task cameras: {task['cameras']})", flush=True)
                 source_video = (bool(getattr(config, 'roboeval_state_hz', 0)) and roboeval is not None

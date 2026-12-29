@@ -128,6 +128,27 @@ collision avoidance or arrival at the original target. Trial recordings retain
 the original policy actions, not the clipped commands; use the clipping logs
 and measured observations when interpreting these recordings.
 
+`adapter_config.model_overrides` changes these settings for one model's trials. Its keys
+are a model's `url` (VLAs) or `name` (LLMs), and each value replaces the listed
+`adapter_config` entries while that model is assigned:
+
+```yaml
+adapter_config:
+  joint_step_mode: clip_commanded
+  gripper_max_step: 0.15
+  model_overrides:
+    https://huggingface.co/org/model:
+      gripper_max_step: 1
+```
+
+Every other model keeps the station's settings. Overrides apply to policies served by the
+local Policy Server; a remote worker's trial uses the station's settings. Looser limits
+allow faster motion, so check them on the real arms first.
+
+`adapter_config.camera_fps: 15` (default 30) lets three cameras share one USB 2 bus.
+Each control step waits for a new frame from every camera, so 30 Hz policies then run at
+about 15 Hz. Use it for testing, not for comparisons. RoboEval continuous capture needs 30.
+
 For MolmoAct2-style smoothing, set `adapter_config.joint_step_mode: interpolate`.
 Each policy target is expanded into linear intermediate commands at 30 Hz,
 starting from fresh SDK feedback. All intermediate commands are sent before

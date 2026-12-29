@@ -13,6 +13,8 @@ All notable changes are listed here. See `VERSIONING.md` for the versioning rule
 - `scripts/finish_yam_setup.sh`: one-time system setup for a YAM station that uses a uv `.venv` (CAN and RealSense udev rules, I2RT SDK).
 - `scripts/run_nscc_eval.sh`: starts the relays to the VLAs hosted on NSCC, the local Policy Server and the eval GUI.
 - `.gitignore` covers dated backups (`*.bak-*`), a linked `.venv` and `.DS_Store`, so a station checkout stays clean.
+- `adapter_config.model_overrides`: adapter settings, such as step limits, for one model's trials only.
+- YAM: `adapter_config.camera_fps` (30 or 15). 15 lets three cameras share one USB 2 bus, for testing.
 
 ### Added
 - YAM: optional `adapter_config.start_poses` moves both arms to a fixed pose before a given model takes over.

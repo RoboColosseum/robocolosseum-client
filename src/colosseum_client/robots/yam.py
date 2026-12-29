@@ -192,7 +192,7 @@ class _RealSenseCamera:
     the local Policy Server; recordings and uploads stay RGB.
     """
 
-    def __init__(self, serial, timeout_ms, depth=False, *, continuous=False):
+    def __init__(self, serial, timeout_ms, depth=False, *, continuous=False, fps=30):
         try:
             import pyrealsense2 as rs
         except ImportError as exc:
@@ -202,9 +202,9 @@ class _RealSenseCamera:
         self.align = self.depth_scale = self.intrinsics = self._depth_m = None
         settings = rs.config()
         settings.enable_device(str(serial))
-        settings.enable_stream(rs.stream.color, 640, 480, rs.format.rgb8, 30)
+        settings.enable_stream(rs.stream.color, 640, 480, rs.format.rgb8, fps)
         if depth:
-            settings.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
+            settings.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, fps)
         try:
             self.profile = profile = self.pipeline.start(settings)
             if depth:
@@ -290,7 +290,7 @@ class YAMRobot(Robot):
         if depth and getattr(config, 'roboeval_state_hz', 0):
             raise ValueError('Continuous RoboEval RGB capture cannot be combined with depth inference')
         settings = dict(config.adapter_config)
-        allowed = {'left_channel', 'right_channel', 'left_gripper_limits',
+        allowed = {'left_channel', 'right_channel', 'camera_fps', 'left_gripper_limits',
                    'right_gripper_limits', 'joint_low', 'joint_high',
                    'left_gripper_calibration_offset', 'right_gripper_calibration_offset',
                    'joint_max_step', 'joint_step_mode', 'joint_limit_mode', 'joint_limit_margin', 'gripper_max_step',
@@ -366,6 +366,17 @@ class YAMRobot(Robot):
         timeout = settings.get('camera_timeout_ms', 1000)
         if type(timeout) is not int or not 1 <= timeout <= 10000:
             raise ValueError('camera_timeout_ms must be an integer in [1, 10000]')
+        # 15 lets three cameras share one USB 2 bus. Every control step waits for a new frame from
+        # each camera, so it also slows 30 Hz policies to about 15 Hz: for testing, not comparisons.
+        fps = settings.get('camera_fps', 30)
+        if type(fps) is not int or fps not in (15, 30):
+            raise ValueError('camera_fps must be 15 or 30')
+        continuous = bool(getattr(config, 'roboeval_state_hz', 0))
+        if continuous and fps != 30:
+            raise ValueError('Continuous RoboEval capture requires camera_fps: 30')
+        camera_options = {**({'continuous': True} if continuous else {}), **({'fps': fps} if fps != 30 else {})}
+        if fps != 30:
+            log.warning('YAM cameras run at %d FPS (adapter_config.camera_fps): 30 Hz policies move slower', fps)
         self._roboeval = None
         self._roboeval_calibration_error = None
         self._camera_serials = dict(config.cameras)
@@ -375,9 +386,9 @@ class YAMRobot(Robot):
         try:
             # Check cameras before enabling either arm. No automatic homing.
             for name in CAMERAS:
-                self.cameras[name] = (_RealSenseCamera(config.cameras[name], timeout, depth=True, **({'continuous': True} if getattr(config, 'roboeval_state_hz', 0) else {}))
+                self.cameras[name] = (_RealSenseCamera(config.cameras[name], timeout, depth=True, **camera_options)
                                       if name == self.depth_role
-                                      else _RealSenseCamera(config.cameras[name], timeout, **({'continuous': True} if getattr(config, 'roboeval_state_hz', 0) else {})))
+                                      else _RealSenseCamera(config.cameras[name], timeout, **camera_options))
                 self.cameras[name].read()
                 if getattr(config, "roboeval_setup", ""):
                     try:

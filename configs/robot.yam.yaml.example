@@ -45,6 +45,13 @@ adapter_config:
   # The example is Optimist's own YAM home pose with the grippers open.
   # start_poses:
   #   https://huggingface.co/CMU-AIRe/Optimist: [0, 1.134464, 1.396263, -1.570796, 0, 0, 1, 0, 1.134464, 1.396263, -1.570796, 0, 0, 1]
+  # 30 (default) or 15. 15 lets three cameras share one USB 2 bus, but slows 30 Hz policies
+  # to about 15 Hz: for testing, not for comparisons.
+  # camera_fps: 30
+  # Settings for one model's trials only, by its url (VLAs) or name (LLMs); others keep the values above.
+  # model_overrides:
+  #   https://huggingface.co/org/model:
+  #     gripper_max_step: 1
   # RealSense role whose aligned depth is streamed when a CaP-X model asks for it
   # (Policy Server capx_camera); only sent to the Policy Server, never recorded.
   # depth_camera: head_image
