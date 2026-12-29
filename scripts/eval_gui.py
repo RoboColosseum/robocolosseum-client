@@ -15,6 +15,8 @@ Remote inference (--mixed-open; online only): the Router picks A and B from one 
 each runs on this station's Policy Server or on a connected remote worker, as with colosseum-robot
 --mixed-open. Only then does the header show a Mixed pool switch (to go local-only for an eval);
 without the flag every eval uses this station's policies. A resumed eval keeps its Router mode.
+At start it deletes evals not touched for 7 days (--keep-days N; 0 keeps all), except those waiting
+for review, submission or upload.
 """
 import argparse
 import asyncio
@@ -54,6 +56,7 @@ import record_evals  # noqa: E402
 import review_evals as rv  # noqa: E402
 
 import colosseum_client.evaluation as ev  # noqa: E402
+from colosseum_client.eval_cleanup import KEEP_DAYS, clean_old_evals  # noqa: E402
 from colosseum_client.robot_config import RobotClientConfig  # noqa: E402
 
 CAMS = rv.CAMS
@@ -1552,7 +1555,11 @@ def main():
     p.add_argument('--offline', action='store_true', help='start in offline mode (no Router, nothing uploaded)')
     p.add_argument('--mixed-open', action='store_true',
                    help='allow remote inference: online evals may run A or B on a connected remote worker')
+    p.add_argument('--keep-days', type=int, default=KEEP_DAYS,
+                   help='at start, delete local evals not touched for this many days (default: %(default)s; 0: never)')
     ARGS = p.parse_args()
+    if ARGS.keep_days < 0:
+        p.error('--keep-days must be 0 or more')
     if not (ARGS.server_dir / ARGS.server_config).exists() and (CLIENT / ARGS.server_config).exists():
         ARGS.server_config = str((CLIENT / ARGS.server_config).resolve())
     OFFLINE[0] = ARGS.offline
@@ -1578,6 +1585,7 @@ def main():
     os.chdir(CLIENT)
     sys.stdout, sys.stderr = Tee(sys.stdout), Tee(sys.stderr)
     install_hooks()
+    clean_old_evals(rv.ROOT, ARGS.keep_days, cache=rv.CACHE, skip_upload=CONFIG.skip_upload)
     print(f'Eval station: open http://127.0.0.1:{ARGS.port}  (Ctrl-C here stops it and the Policy Server)')
     uvicorn.run(app, host='127.0.0.1', port=ARGS.port, log_level='warning')
 

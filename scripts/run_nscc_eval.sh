@@ -33,6 +33,8 @@
 #                                (default: configs/local-runtime-<embodiment>.yaml)
 #   --robot-config FILE          client config, relative to --client-dir
 #                                (default: configs/robot.<embodiment>.yaml)
+#   --keep-days N                delete local evaluations not touched for N days at start (default: 7;
+#                                0 keeps all); those waiting for review, submission or upload stay
 # Environment: TS_HOST (default colosseum-<embodiment>).
 # LLM keys: entered and checked on the GUI's Setup page (kept in robocolosseum-client/local/llm-keys.env).
 # Logs: robocolosseum-client/local/logs/nscc-<embodiment>/
@@ -55,13 +57,14 @@ MIXED=0
 OFFLINE=0
 SERVER_CONFIG=""
 ROBOT_CONFIG=""
+KEEP_DAYS=""
 WAIT=300
 USE_SAM3=1
 CLIENT_DIR=$(dirname "$SCRIPT_DIR")
 POLICY_DIR="$(dirname "$CLIENT_DIR")/robocolosseum-policy-server"
 while [ $# -gt 0 ]; do
     case "$1" in
-        -e|--embodiment|--policy-dir|--client-dir|--wait|--server-config|--robot-config)
+        -e|--embodiment|--policy-dir|--client-dir|--wait|--server-config|--robot-config|--keep-days)
             [ -n "${2:-}" ] || die "$1 needs a value (see --help)" ;;
     esac
     case "$1" in
@@ -74,6 +77,7 @@ while [ $# -gt 0 ]; do
         --no-sam3) USE_SAM3=0; shift ;;
         --server-config) SERVER_CONFIG=$2; shift 2 ;;
         --robot-config) ROBOT_CONFIG=$2; shift 2 ;;
+        --keep-days) KEEP_DAYS=$2; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; die "unknown option: $1" ;;
     esac
@@ -102,6 +106,7 @@ case "$EMBODIMENT" in
     *) usage >&2; die "-e must be so101, yam or bi_so101" ;;
 esac
 case "$WAIT" in ''|*[!0-9]*) die "--wait must be a number of seconds" ;; esac
+case "$KEEP_DAYS" in *[!0-9]*) die "--keep-days must be a number of days" ;; esac
 if [ "$USE_SAM3" -eq 0 ]; then JOB_MODELS=${JOB_MODELS%:sam3}; fi
 
 TS_HOST=${TS_HOST:-colosseum-$EMBODIMENT}
@@ -280,6 +285,7 @@ echo "      Running on ws://127.0.0.1:$SERVER_PORT (log: $LOG_DIR/policy-server.
 
 # ---------- 3. web GUI ----------
 GUI_ARGS=(--config "$ROBOT_CONFIG" --server-dir "$POLICY_DIR" --server-config "$SERVER_CONFIG")
+if [ -n "$KEEP_DAYS" ]; then GUI_ARGS+=(--keep-days "$KEEP_DAYS"); fi
 mode="this station's policies only"
 if [ "$OFFLINE" -eq 1 ]; then GUI_ARGS+=(--offline); mode="offline"; fi
 if [ "$MIXED" -eq 1 ]; then GUI_ARGS+=(--mixed-open); mode="mixed Open Track (remote inference allowed)"; fi

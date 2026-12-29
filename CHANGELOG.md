@@ -23,11 +23,13 @@ All notable changes are listed here. See `VERSIONING.md` for the versioning rule
 - YAM: `adapter_config.camera_fps` (30 or 15). 15 lets three cameras share one USB 2 bus, for testing.
 
 ### Added
+- Eval GUI and `scripts/run_nscc_eval.sh`: at start, local evaluations not touched for 7 days are deleted, except those waiting for review, submission or upload. `--keep-days N` changes the limit; 0 turns it off.
 - YAM: optional `adapter_config.start_poses` moves both arms to a fixed pose before a given model takes over.
 - Local inference: when the Policy Server asks for `history` (Optimist on YAM), the Client waits until the arms are still before each request, which also carries the last 1.5 s of arm states and camera frames. All frames go as JPEG. It is not recorded. Release together with the matching Policy Server.
 
 ### Impact on stations
-- None, unless `start_poses` is set or the assigned model asks for history.
+- **Old local evaluations are now deleted when the Eval GUI starts.** Copy recordings you want to keep out of `evaluation_dir`, or start with `--keep-days 0`.
+- Otherwise none, unless `start_poses` is set or the assigned model asks for history.
 
 ## v1.0.1 — 2026-12-17
 

@@ -142,6 +142,11 @@ uv pip install --python .venv/bin/python -e '.[gui]'   # once
   station or on a connected remote worker. The **Mixed pool** switch in the header goes back to local
   policies only. A resumed evaluation keeps its mode, and offline evaluations are never mixed.
   `scripts/record_evals.py` takes the same flag.
+- **Old evaluations are deleted at start**, so camera frames do not fill the disk: every evaluation in
+  `evaluation_dir` that nothing has written to for 7 days, interrupted, discarded and offline ones included.
+  This cannot be undone. Evaluations waiting for review or submission, and submitted ones whose dataset is
+  not uploaded, stay and are listed in the terminal. `--keep-days N` changes the limit and `--keep-days 0`
+  turns it off; `scripts/run_nscc_eval.sh` takes the same option.
 
 ## 0. Check I2RT in the Client environment
 
