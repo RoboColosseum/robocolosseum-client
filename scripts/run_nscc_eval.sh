@@ -3,8 +3,9 @@
 # Server, then the web GUI (http://127.0.0.1:8770). Ctrl-C stops everything. Start the robot's NSCC
 # job first (TUNNEL=tailscale). It uses the Client checkout it is in and the robocolosseum-policy-server
 # folder next to that checkout; both need their .venv synced.
-# On YAM it also relays 127.0.0.1:9160 to the Praxis service on the GPU host ($TS_HOST:9160), which
-# runs outside the NSCC job: its status is reported, but the script does not wait for it.
+# On YAM it also relays 127.0.0.1:9160 and 9161 to the Praxis and Optimist services on the GPU host
+# ($TS_HOST, same ports), which run outside the NSCC job: their status is reported, but the script
+# does not wait for them.
 #
 #   bash scripts/run_nscc_eval.sh                  # this station's policies only
 #   bash scripts/run_nscc_eval.sh --mixed-open     # also allow remote inference (mixed Open Track)
@@ -83,14 +84,14 @@ done
 # Ports and model order match the NSCC job's MODELS (robocolosseum-host/nscc_pbs_remote_inference/README.md).
 # Both jobs run SAM3 as a sixth family on the port after the five VLAs; it needs no relay.
 # EXTRA_RELAYS: "local_port:remote_port:label:timeout_s" for services on $TS_HOST outside the NSCC job.
-# Praxis waits 120 s, like the Policy Server.
+# Both wait 120 s, like the Policy Server.
 EXTRA_RELAYS=()
 case "$EMBODIMENT" in
     so101) REMOTE_BASE=9101; LOCAL_BASE=9201; JOB_MODELS=molmoact2:pi05:groot:g05:lingbot:sam3
            MODELS=(MolmoAct2 pi0.5 "GR00T N1.7" G05 LingBot) ;;
     yam)   REMOTE_BASE=9111; LOCAL_BASE=9211; JOB_MODELS=molmoact2:pi05:groot:lingbot:g05:sam3
            MODELS=(MolmoAct2 pi0.5 "GR00T N1.7" LingBot G05)
-           EXTRA_RELAYS=("9160:9160:Praxis:120") ;;
+           EXTRA_RELAYS=("9160:9160:Praxis:120" "9161:9161:Optimist:120") ;;
     *) usage >&2; die "-e must be so101 or yam" ;;
 esac
 case "$WAIT" in ''|*[!0-9]*) die "--wait must be a number of seconds" ;; esac
