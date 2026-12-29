@@ -10,10 +10,10 @@
 #   bash scripts/run_nscc_eval.sh --mixed-open     # also allow remote inference (mixed Open Track)
 #   bash scripts/run_nscc_eval.sh --offline        # no Router, nothing uploaded (testing only)
 #   bash scripts/run_nscc_eval.sh --offline --server-config configs/local-runtime-yam-astar.yaml
-#                                                      # offline test drive with GPT through A*STAR
+#                                                      # offline test drive with another Policy Server config
 #
-# Offline, the Record page lets you choose the policy for A and B (or leave them random); an LLM can
-# be chosen when its key works on the Setup page (GPT via A*STAR: the "A*STAR AICP" key).
+# Offline, A and B are picked at random from offline_policies in the robot config, or from every local
+# VLA without it. An LLM must be listed there, and its key must work on the Setup page.
 #   bash scripts/run_nscc_eval.sh -e so101
 #
 # --mixed-open: the Router picks A and B from one Open Track pool, and each runs on this station's

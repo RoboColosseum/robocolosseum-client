@@ -16,6 +16,9 @@ class RobotClientConfig:
     llm_api_keys: Mapping[str, str] = field(default_factory=dict, repr=False)
     llm_account_logins: Mapping[str, str] = field(default_factory=dict)
     llm_control_mode: str = "joint_pos"
+    # Offline mode (scripts/offline_router.py) picks only from these Policy Server model names;
+    # empty: every local VLA.
+    offline_policies: tuple[str, ...] = ()
     institution: str = ""
     country: str = ""
     scene: str = ""
@@ -130,7 +133,7 @@ class RobotClientConfig:
             "institution", "country", "test", "use_local_action_contract", "scene", "evaluator", "track", "policy_server_url", "prepare_timeout",
             "robot_type", "adapter", "adapter_config", "api_url", "evaluation_dir", "recording", "roboeval_setup", "roboeval_state_hz", "skip_upload", "max_trial_steps",
             "url", "dataset_url", "dataset_token", "dataset_token_file",
-            "token", "llm_api_keys", "llm_account_logins", "llm_control_mode",
+            "token", "llm_api_keys", "llm_account_logins", "llm_control_mode", "offline_policies",
             "cameras",
             "instruction",
             "control_hz",
@@ -168,8 +171,14 @@ class RobotClientConfig:
         if adapter is not None and (adapter != "droid" or robot_type != "franka"):
             raise ValueError("legacy adapter is supported only as adapter: droid with robot_type: franka")
 
+        offline_policies = value.get("offline_policies") or []
+        if (not isinstance(offline_policies, list)
+                or any(not isinstance(name, str) or not name.strip() for name in offline_policies)):
+            raise ValueError("offline_policies must be a list of Policy Server model names")
+
         config = cls(
             url=value["url"],
+            offline_policies=tuple(dict.fromkeys(name.strip() for name in offline_policies)),
             token=value["token"],
             llm_api_keys=value.get("llm_api_keys", {}),
             llm_account_logins=value.get("llm_account_logins", {}),

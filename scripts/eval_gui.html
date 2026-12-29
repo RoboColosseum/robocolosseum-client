@@ -225,6 +225,8 @@ code{font:12px ui-monospace,monospace;background:var(--glass2);padding:1px 5px;b
 .pill .d{width:8px;height:8px;border-radius:50%;background:var(--mut)}
 .pill.ok .d{background:var(--ok);box-shadow:0 0 0 4px var(--okbg)}.pill.fail .d{background:var(--bad)}.pill.running .d{background:var(--warn)}
 button.pill{cursor:pointer;border:1px solid transparent}.pill.offline{color:var(--warn);border-color:var(--warn)}.pill.offline .d{background:var(--warn);box-shadow:0 0 0 4px var(--warnbg)}
+.pill.mixed{color:var(--ok);border-color:var(--ok)}.pill.mixed .d{background:var(--ok);box-shadow:0 0 0 4px var(--okbg)}
+button.pill:disabled{cursor:default;opacity:.55}.pill[hidden]{display:none}
 </style>
 </head>
 <body>
@@ -233,6 +235,7 @@ button.pill{cursor:pointer;border:1px solid transparent}.pill.offline{color:var(
   <div class="brand"><div class="logo">E</div><div><b>Eval Station</b><div class="mut" style="font-size:12px" id="sub"></div></div></div>
   <div class="pill glass" id="srvpill"><span class="d"></span><span>Policy Server</span></div>
   <button class="pill glass" id="offBtn" title="Offline mode: no Router, two random local policies, nothing uploaded"><span class="d"></span><span>Online</span></button>
+  <button class="pill glass" id="mixBtn" hidden title="Mixed pool: the Router picks A and B from local and connected remote policies (online only)"><span class="d"></span><span>Local only</span></button>
   <nav class="steps glass">
     <button data-v="setup"><span class="n">1</span>Setup</button>
     <button data-v="record"><span class="n">2</span>Record</button>
@@ -346,7 +349,7 @@ const CHECKS=[
  ['arms','Both arms respond','Every motor in the left and right arm answers. Nothing moves.',[['Check','arms']]],
  ['cameras','Cameras','Top camera plus the two wrist cameras.',[['Capture','cameras']]],
  ['router','Router connection','The Colosseum server that assigns policies and stores results.',[['Check','router']]],
- ['keys','AI API keys','Keys for the GPT, Grok, Claude and Gemini policies and Dream-1. Claude also writes the review feedback.',[['API keys…','__keys'],['Verify','keys']]],
+ ['keys','AI API keys','Keys for the GPT, Grok, Claude and Gemini policies, Dream-1, and OpenRouter (Qwen, Kimi, DeepSeek). Claude also writes the review feedback.',[['API keys…','__keys'],['Verify','keys']]],
  ['server','Policy Server','Runs the policies on this computer.',[['Start','server'],['Stop','server_stop']]],
 ];
 const REQUIRED=['can','arms','cameras','router','keys','server'];
@@ -411,17 +414,24 @@ function renderChecks(){
   $('#start').disabled=ST.recording;
   $('#evTitle').textContent=ST.offline?'Offline evaluations':'Evaluations';
   const ob=$('#offBtn');ob.classList.toggle('offline',ST.offline);ob.disabled=ST.recording;ob.querySelector('span:last-child').textContent=ST.offline?'Offline':'Online';
+  const mb=$('#mixBtn'),mixOn=ST.mixed&&!ST.offline;mb.hidden=!ST.mixed_allowed;mb.classList.toggle('mixed',mixOn);mb.disabled=ST.recording||ST.offline;
+  mb.querySelector('span:last-child').textContent=mixOn?'Mixed pool':'Local only';
+  mb.title=ST.offline?'Mixed pool is online only':mixOn?'Mixed pool: A and B may run on this station or on a connected remote worker. Click for local policies only.'
+    :'Local policies only. Click for the mixed pool: A and B from local and connected remote policies.';
   $('#recLead').textContent=ST.offline?'Offline: two local policies are picked at random as A and B, and the robot tries the task once with each. Nothing is uploaded.'
+    :mixOn?'Describe the task. The Router picks two policies, A and B, from one pool: each runs on this station or on a connected remote worker. The robot tries the task once with each.'
     :'Describe the task. The Router picks two policies, A and B, and the robot tries the task once with each.';
 }
 $('#offBtn').onclick=()=>{const on=!ST.offline;
   if(on&&!confirm('Switch to offline mode? No Router: each eval picks two local policies at random, and nothing is uploaded.'))return;
   api('/api/offline',{on}).then(()=>toast(on?'Offline mode: nothing will be uploaded.':'Back online. Checking the Router…')).catch(e=>toast(e.message))};
+$('#mixBtn').onclick=()=>{const on=!ST.mixed;
+  api('/api/mixed',{on}).then(()=>toast(on?'Mixed pool: new evaluations may run A or B on a remote worker.':'Local policies only for new evaluations.')).catch(e=>toast(e.message))};
 
 function openKeys(){
   // Every provider, with its last check when there was one (the check skips keys no policy needs).
   const seen=Object.fromEntries((ST&&ST.keys||[]).map(k=>[k.provider,k]));
-  const rows=[['openai','OpenAI · GPT'],['xai','xAI · Grok'],['anthropic','Anthropic · Claude'],['google','Google · Gemini'],['dream','Dream Labs · Dream-1'],['openrouter','OpenRouter (optional)']]
+  const rows=[['openai','OpenAI · GPT'],['xai','xAI · Grok'],['anthropic','Anthropic · Claude'],['google','Google · Gemini'],['dream','Dream Labs · Dream-1'],['openrouter','OpenRouter · Qwen, Kimi, DeepSeek']]
     .map(([provider,label])=>seen[provider]||{provider,label});
   $('#keyInputs').innerHTML=rows.map(k=>{const login=k.source=='Claude Code login';
     return `<label for="key-${k.provider}">${esc(k.label)} ${k.source?`<span style="text-transform:none;font-weight:400">· ${login?'using the Claude Code login':'key saved'}${k.ok?' ✓':''}</span>`:''}</label>

@@ -15,6 +15,9 @@ llm_api_keys:
   google: env:GEMINI_API_KEY
   alibaba: env:DASHSCOPE_API_KEY  # Qwen (Alibaba Model Studio)
   moonshot: env:MOONSHOT_API_KEY  # Kimi (Moonshot AI)
+# Optional: the Policy Server model names that the eval GUI's offline mode picks A and B from (at least two).
+# LLMs can be listed; they still need the internet and a key. Without it: every local VLA.
+# offline_policies: [MODEL_NAME, ANOTHER_MODEL_NAME]
 control_hz: 30
 # Native capture is RGB 640x480 at 30 FPS per RealSense camera.
 cameras:
