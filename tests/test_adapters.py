@@ -128,3 +128,38 @@ def test_shared_example_selects_todo_robot_without_opening_hardware(tmp_path, na
     assert not settings.test
     with pytest.raises(NotImplementedError, match='hardware control is not implemented'):
         make_robot(settings)
+
+
+OPTIMIST = 'https://huggingface.co/CMU-AIRe/Optimist'
+
+
+def overridden(**adapter_config):
+    return config(robot_type='yam', adapter_config={
+        'joint_step_mode': 'clip_commanded', 'joint_max_step': [0.15] * 12, 'gripper_max_step': 0.15,
+        **adapter_config,
+        'model_overrides': {OPTIMIST: {'joint_max_step': [0.23] * 12, 'gripper_max_step': 1},
+                            'gemini-4-hydrogen': {'joint_step_mode': 'reject'}}})
+
+
+def test_model_overrides_apply_only_to_the_assigned_model():
+    base = {'joint_step_mode': 'clip_commanded', 'joint_max_step': [0.15] * 12, 'gripper_max_step': 0.15}
+    optimist = adapters.config_for_model(overridden(), {'url': OPTIMIST, 'revision': 'a' * 40})
+    assert optimist.adapter_config == {**base, 'joint_max_step': [0.23] * 12, 'gripper_max_step': 1}
+    other = adapters.config_for_model(overridden(), {'url': 'https://huggingface.co/allenai/MolmoAct2-BimanualYAM'})
+    assert other.adapter_config == base
+    llm = adapters.config_for_model(overridden(), {'url': 'https://example.com/v1', 'name': 'gemini-4-hydrogen'})
+    assert llm.adapter_config['joint_step_mode'] == 'reject'
+    assert adapters.config_for_model(overridden()).adapter_config == base
+
+
+def test_model_overrides_rejects_malformed_entries():
+    with pytest.raises(ValueError, match='model_overrides'):
+        adapters.config_for_model(config(adapter_config={'model_overrides': {OPTIMIST: 'loose'}}), {'url': OPTIMIST})
+
+
+def test_make_robot_strips_unapplied_model_overrides(monkeypatch):
+    seen = []
+    monkeypatch.setattr(adapters, 'load_adapter_factory', lambda name: lambda cfg: seen.append(cfg) or object())
+    make_robot(overridden())
+    assert 'model_overrides' not in seen[0].adapter_config
+    assert seen[0].adapter_config['gripper_max_step'] == 0.15
