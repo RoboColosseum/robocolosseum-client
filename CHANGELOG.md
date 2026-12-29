@@ -14,6 +14,13 @@ All notable changes are listed here. See `VERSIONING.md` for the versioning rule
 - `scripts/run_nscc_eval.sh`: starts the relays to the VLAs hosted on NSCC, the local Policy Server and the eval GUI.
 - `.gitignore` covers dated backups (`*.bak-*`), a linked `.venv` and `.DS_Store`, so a station checkout stays clean.
 
+### Added
+- YAM: optional `adapter_config.start_poses` moves both arms to a fixed pose before a given model takes over.
+- Local inference: when the Policy Server asks for `history` (Optimist on YAM), the Client waits until the arms are still before each request, which also carries the last 1.5 s of arm states and camera frames. All frames go as JPEG. It is not recorded. Release together with the matching Policy Server.
+
+### Impact on stations
+- None, unless `start_poses` is set or the assigned model asks for history.
+
 ## v1.0.1 — 2026-12-17
 
 First versioned baseline. No functional change from the previous `main`; this release adds the versioning policy and aligns the package version with the tag.
