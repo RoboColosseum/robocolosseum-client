@@ -160,7 +160,7 @@ class LocalPolicyClient(ColosseumClient):
                         parsed_extras = json.loads(raw_extras)
                         if isinstance(parsed_extras, dict):
                             extras = parsed_extras.get('observation_extras', [])
-                if not isinstance(extras, list) or not set(extras) <= {'depth'}:
+                if not isinstance(extras, list) or not set(extras) <= {'depth', 'history'}:
                     raise ProtocolError('Unsupported observation_extras in local readiness')
                 self.observation_extras = tuple(extras)
                 if self.use_local_action_contract:

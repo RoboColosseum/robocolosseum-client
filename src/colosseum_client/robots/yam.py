@@ -294,7 +294,7 @@ class YAMRobot(Robot):
                    'right_gripper_limits', 'joint_low', 'joint_high',
                    'left_gripper_calibration_offset', 'right_gripper_calibration_offset',
                    'joint_max_step', 'joint_step_mode', 'joint_limit_mode', 'joint_limit_margin', 'gripper_max_step',
-                   'zero_position_tolerance', 'camera_timeout_ms', 'depth_camera'}
+                   'zero_position_tolerance', 'camera_timeout_ms', 'depth_camera', 'start_poses'}
         if settings.keys() - allowed:
             raise ValueError(f'Unknown YAM settings: {sorted(settings.keys() - allowed)}')
         # Only a Policy Server that asks for depth (CaP-X models) turns it on.
@@ -336,6 +336,14 @@ class YAMRobot(Robot):
             raise ValueError('YAM requires joint_low < joint_high and positive joint_max_step')
         if np.any(self.low > 0) or np.any(self.high < 0):
             raise ValueError('YAM normal finish requires zero within all joint limits')
+        self.start_poses = settings.get('start_poses', {})
+        if not isinstance(self.start_poses, dict):
+            raise ValueError('start_poses must map a model runtime_profile, subfolder or URL to 14 values')
+        for key, pose in self.start_poses.items():
+            try:
+                self._validated_action(pose)
+            except ValueError as error:
+                raise ValueError(f'start_poses[{key!r}]: {error}') from None
         channels = [settings.get(f'{side}_channel') for side in ('left', 'right')]
         if any(not isinstance(c, str) or not c.strip() for c in channels) or channels[0] == channels[1]:
             raise ValueError('YAM requires distinct left_channel and right_channel')
@@ -714,6 +722,32 @@ class YAMRobot(Robot):
             except Exception:
                 log.exception('YAM command failure cleanup failed')
             raise
+
+    async def prepare_for_model(self, model, robot_call):
+        """Ramp to the start pose configured for the assigned model, if any.
+
+        Same speed, and same handling of a pose slightly past a limit, as the ramp
+        to zero in finish_trial. The path is linear in joint space and is not
+        collision-checked. Returns the matched start_poses key, or None.
+        """
+        key = next((key for key in (model.get('runtime_profile'), model.get('subfolder'), model.get('url'))
+                    if key in self.start_poses), None)
+        if key is None:
+            return None
+        print(f'YAM moving to the start pose configured for {key}. Keep clear.', flush=True)
+        pose = self._validated_action(self.start_poses[key])
+        measured = np.concatenate(await robot_call(self._read_positions))
+        start = np.clip(measured, np.r_[self.low[:6], 0, self.low[6:], 0], np.r_[self.high[:6], 1, self.high[6:], 1])
+        if np.any(np.abs(measured - start) > .05):
+            self._validated_action(measured)
+        increment = np.minimum(self.max_step, .15 / 30)
+        limits = np.r_[increment[:6], .01, increment[6:], .01]
+        intervals = max(1, int(np.ceil(np.max(np.abs(pose - start) / limits))))
+        for target in np.linspace(start, pose, intervals + 1)[1:]:
+            await robot_call(self._send_action, target)
+            await asyncio.sleep(1 / 30)
+        await asyncio.sleep(1.5)  # settle; a model that reads 1.5 s of history then starts from still arms
+        return key
 
     async def finish_trial(self, robot_call):
         """Return to zero; caller must gate execution and cancellation.
