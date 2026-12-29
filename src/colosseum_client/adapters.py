@@ -41,8 +41,39 @@ def load_adapter_factory(name: str):
     return factory
 
 
+MODEL_OVERRIDES_KEY = 'model_overrides'
+
+
+def config_for_model(config: RobotClientConfig, model=None) -> RobotClientConfig:
+    """Apply adapter_config.model_overrides for the assigned model and drop the key.
+
+    model_overrides maps a model's url (VLAs; the Router sends url/revision) or name (LLMs) to
+    adapter_config entries for that model's trials only, e.g. looser step limits for one VLA while
+    every other model keeps the station's settings. Without a match the base settings apply.
+    """
+    settings = config.adapter_config
+    if MODEL_OVERRIDES_KEY not in settings:
+        return config
+    overrides = settings[MODEL_OVERRIDES_KEY] or {}
+    if not isinstance(overrides, dict) or not all(
+            isinstance(key, str) and isinstance(value, dict) for key, value in overrides.items()):
+        raise ValueError('adapter_config.model_overrides must map a model url or name to a mapping')
+    merged = {key: value for key, value in settings.items() if key != MODEL_OVERRIDES_KEY}
+    if model:
+        keys = [model.get('url'), model.get('name')]
+        matches = [overrides[key] for key in keys if isinstance(key, str) and key in overrides]
+        if len(matches) > 1:
+            raise ValueError('adapter_config.model_overrides has entries for both the url and the name of one model')
+        if matches:
+            if MODEL_OVERRIDES_KEY in matches[0]:
+                raise ValueError('adapter_config.model_overrides entries cannot nest model_overrides')
+            merged.update(matches[0])
+    return replace(config, adapter_config=merged)
+
+
 def make_robot(config: RobotClientConfig, *, action_space: str = "joint_position", control_mode: str = "joint_pos",
                depth: bool = False) -> Robot:
+    config = config_for_model(config)  # strips model_overrides when the caller did not apply them
     if config.test or config.robot_type == 'test':
         return TestRobot(config, control_mode=control_mode)
     if config.robot_type == 'yam' and action_space == 'eef_abs_pose':
