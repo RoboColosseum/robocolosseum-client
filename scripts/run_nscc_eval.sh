@@ -22,7 +22,7 @@
 # "Mixed pool" switch in its header to go back to local-only for an evaluation.
 #
 # Options:
-#   -e, --embodiment so101|yam   robot on this laptop (default: yam)
+#   -e, --embodiment so101|yam|bi_so101   robot on this laptop (default: the only configs/robot.<embodiment>.yaml)
 #   --mixed-open, --mix-open     allow remote inference: mixed Open Track through the Router
 #   --offline                    no Router, nothing uploaded (testing only)
 #   --policy-dir DIR             Policy Server checkout (default: robocolosseum-policy-server next to the Client)
@@ -50,7 +50,7 @@ healthy() {
 }
 sam3_up() { curl -sf -m 5 -o /dev/null "$SAM3_URL/openapi.json"; }   # SAM3 has no /healthz
 
-EMBODIMENT=yam
+EMBODIMENT=""
 MIXED=0
 OFFLINE=0
 SERVER_CONFIG=""
@@ -78,6 +78,12 @@ while [ $# -gt 0 ]; do
         *) usage >&2; die "unknown option: $1" ;;
     esac
 done
+if [ -z "$EMBODIMENT" ]; then
+    found=()
+    for e in yam so101 bi_so101; do [ -f "$CLIENT_DIR/configs/robot.$e.yaml" ] && found+=("$e"); done
+    [ ${#found[@]} -eq 1 ] || die "pass -e: found configs/robot.<embodiment>.yaml for: ${found[*]:-none}"
+    EMBODIMENT=${found[0]}
+fi
 [ "$MIXED" -eq 0 ] || [ "$OFFLINE" -eq 0 ] \
     || die "--mixed-open and --offline cannot be combined (remote inference goes through the Router)"
 
@@ -92,14 +98,15 @@ case "$EMBODIMENT" in
     yam)   REMOTE_BASE=9111; LOCAL_BASE=9211; JOB_MODELS=molmoact2:pi05:groot:lingbot:g05:sam3
            MODELS=(MolmoAct2 pi0.5 "GR00T N1.7" LingBot G05)
            EXTRA_RELAYS=("9160:9160:Praxis:120" "9161:9161:Optimist:120") ;;
-    *) usage >&2; die "-e must be so101 or yam" ;;
+    bi_so101) ;;   # LLMs and Dream-1 only: no NSCC job, no relays
+    *) usage >&2; die "-e must be so101, yam or bi_so101" ;;
 esac
 case "$WAIT" in ''|*[!0-9]*) die "--wait must be a number of seconds" ;; esac
 if [ "$USE_SAM3" -eq 0 ]; then JOB_MODELS=${JOB_MODELS%:sam3}; fi
 
 TS_HOST=${TS_HOST:-colosseum-$EMBODIMENT}
 SAM3_URL=http://$TS_HOST:$((REMOTE_BASE + 5))
-SERVER_CONFIG=${SERVER_CONFIG:-configs/local-runtime-$EMBODIMENT.yaml}
+SERVER_CONFIG=${SERVER_CONFIG:-configs/local-runtime-${EMBODIMENT//_/-}.yaml}
 ROBOT_CONFIG=${ROBOT_CONFIG:-configs/robot.$EMBODIMENT.yaml}
 
 # ---------- checks ----------
@@ -164,7 +171,7 @@ for r in "${EXTRA_RELAYS[@]}"; do
 done
 port_open "$SERVER_PORT" && die "port $SERVER_PORT is in use; stop the Policy Server that is already running"
 
-if command -v tailscale >/dev/null; then
+if [ "$EMBODIMENT" != bi_so101 ] && command -v tailscale >/dev/null; then
     ts_line=$(tailscale status 2>/dev/null | awk -v h="$TS_HOST" '$2 == h' || true)
     [ -n "$ts_line" ] || die "$TS_HOST is not on your tailnet. Start the $EMBODIMENT job with TUNNEL=tailscale" \
         "and MODELS=$JOB_MODELS, then check 'tailscale status'."
@@ -192,6 +199,7 @@ trap 'exit 130' INT TERM
 mkdir -p "$LOG_DIR"
 
 # ---------- 1. relays ----------
+if [ "$EMBODIMENT" != bi_so101 ]; then
 echo "[1/3] Relays: $TS_HOST:$REMOTE_BASE-$((REMOTE_BASE + 4)) -> 127.0.0.1:$LOCAL_BASE-$((LOCAL_BASE + 4))"
 for i in 0 1 2 3 4; do
     python3 "$RELAY" --remote "http://$TS_HOST:$((REMOTE_BASE + i))" \
@@ -252,6 +260,7 @@ if [ "$USE_SAM3" -eq 1 ] && [ "$SAM3_READY" -eq 0 ]; then
     impact=""; [ "$EMBODIMENT" = so101 ] && impact=" the -capx models will fail."
     echo "WARNING: SAM3 is not answering at $SAM3_URL;$impact Check" \
         "$EMBODIMENT/sam3/stderr.<jobid>.log on NSCC, or pass --no-sam3 if the job runs without it."
+fi
 fi
 
 # ---------- 2. Policy Server ----------
