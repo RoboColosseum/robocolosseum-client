@@ -177,3 +177,71 @@ def test_a_refused_station_is_not_hidden_by_its_own_dream_key(gui, monkeypatch):
     monkeypatch.setattr(gui, 'verify_key', lambda *a: (True, 'works'))
     gui.check_keys()
     assert gui.S.checks['keys']['status'] == 'fail' and 'refused this device' in gui.S.checks['keys']['detail']
+
+
+# ---- the review feedback
+@pytest.fixture
+def feedback(gui, monkeypatch):
+    """Press "Write from my observations"; returns (what the Policy Server was asked, press)."""
+    asked = []
+    monkeypatch.setattr(gui, 'known', lambda eid: eid)
+    monkeypatch.setattr(gui.rv, 'load', lambda eid: {'assignment': {}})
+    monkeypatch.setattr(gui.rv, 'runs', lambda d: [])
+    monkeypatch.setattr(gui, 'feedback_with_local_key', lambda prompt: 'local text')
+    factors = {f: 'none' if f == 'safety' else 'tie' for f in gui.FACTORS}
+
+    def press(answer, central=True):
+        serve(gui, monkeypatch, models(gpt='enabled'), central=central)
+        monkeypatch.setattr(gui.key_server, 'write_feedback', lambda *a: asked.append(a) or answer)
+        return gui.generate_feedback('ev-1', {'notes': {'A': 'fell'}, 'factors': factors})['feedback']
+    return asked, press
+
+
+def test_feedback_comes_from_the_key_servers_claude_key(gui, feedback):
+    asked, press = feedback
+    assert press(('central text', '', False)) == 'central text'
+    assert asked[0][:2] == (gui.ARGS.server_dir, 'server.yaml') and asked[0][3] == 'ev-1'
+
+
+def test_feedback_uses_the_stations_key_only_when_allowed(gui, feedback):
+    _, press = feedback
+    assert press(('', 'no key', True)) == 'local text'
+    with pytest.raises(gui.HTTPException, match='paused'):
+        press(('', 'paused', False))
+
+
+def test_a_rejected_local_key_says_why_it_was_used(gui, feedback, monkeypatch):
+    def rejected(prompt):
+        raise gui.HTTPException(502, 'The Anthropic key was rejected')
+    monkeypatch.setattr(gui, 'feedback_with_local_key', rejected)
+    with pytest.raises(gui.HTTPException) as caught:
+        feedback[1](('', 'no route', True))
+    assert 'no route' in caught.value.detail and 'rejected' in caught.value.detail
+
+
+def test_feedback_without_a_key_server_or_with_a_relay_stays_local(gui, feedback, monkeypatch):
+    asked, press = feedback
+    assert press(('central text', '', False), central=False) == 'local text'
+    monkeypatch.setattr(gui, 'relay_url', lambda provider: 'https://relay/v1')
+    assert press(('central text', '', False)) == 'local text' and asked == []
+
+
+@pytest.mark.parametrize('stdout, stderr, expected', [
+    ('noise\n{"text": "Policy A"}', '', ('Policy A', '', False)),
+    ('{"error": "none", "code": "no_key"}', '', ('', 'none', True)),
+    ('{"error": "paused", "code": "provider_not_allowed"}', '', ('', 'paused', False)),
+    ('{"error": "rejected", "code": "claude"}', '', ('', 'rejected', False)),
+    ('garbage', '', ('', 'the Policy Server gave no usable answer', False))])
+def test_feedback_command_output(key_server, monkeypatch, stdout, stderr, expected):
+    ran = []
+    monkeypatch.setattr(key_server.subprocess, 'run',
+                        lambda command, **k: ran.append((command, k)) or SimpleNamespace(stdout=stdout, stderr=stderr))
+    assert key_server.write_feedback('.', 'c.yaml', 'my notes', 'ev-1') == expected
+    assert ran[0][1]['input'] == 'my notes' and 'my notes' not in ran[0][0]  # not visible in the process list
+
+
+def test_an_old_policy_server_allows_the_local_key(key_server, monkeypatch):
+    monkeypatch.setattr(key_server.subprocess, 'run', lambda *a, **k: SimpleNamespace(
+        stdout='', stderr='No module named colosseum_policy_server.review_feedback'))
+    text, error, local = key_server.write_feedback('.', 'c.yaml', 'x', 'ev-1')
+    assert (text, local) == ('', True) and 'update the Policy Server' in error

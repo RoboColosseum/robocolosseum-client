@@ -50,6 +50,28 @@ def model_status(server_dir, server_config, timeout=45):
         return {}, None, 'the key server check gave no usable answer'
 
 
+def write_feedback(server_dir, server_config, prompt, run_id, timeout=240):
+    """(text, error, local): review feedback that the Policy Server has Claude write with the key server's Anthropic
+    key, which stays there. local: whether this station's own Claude key or login may be used instead."""
+    command = [shutil.which('uv') or 'uv', 'run', '--no-sync', 'python', '-m',
+               'colosseum_policy_server.review_feedback', '--config', str(server_config), '--run-id', run_id]
+    try:
+        done = subprocess.run(command, cwd=server_dir, input=prompt, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return '', 'Claude took too long', False
+    except OSError as exc:
+        return '', f'could not run the Policy Server ({type(exc).__name__})', False
+    if 'No module named colosseum_policy_server.review_feedback' in done.stderr:
+        return '', "update the Policy Server: it cannot use the key server's Claude key for feedback", True
+    try:
+        reply = json.loads(done.stdout.strip().splitlines()[-1])
+        if 'text' in reply:
+            return str(reply['text']), '', False
+        return '', str(reply['error']), reply.get('code') in ('no_key', 'unreachable', 'timeout')
+    except (IndexError, KeyError, TypeError, ValueError):
+        return '', 'the Policy Server gave no usable answer', False
+
+
 def _names(models):
     """model -> the provider name the Router is offered for it (None for a model of no known provider)."""
     own = {name: model_provider(name) for name in models}

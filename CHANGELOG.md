@@ -8,6 +8,9 @@ All notable changes are listed here. See `VERSIONING.md` for the versioning rule
 - Eval GUI: when the Policy Server config has a `key_server` section, the Keys check asks the key server instead of
   needing each provider's key on this station. The Router is only offered providers whose key is enabled there, checked
   again at the start of each evaluation.
+- Eval GUI: with a `key_server` section, "Write from my observations" uses the key server's Anthropic key through the
+  Policy Server. The station's own key or Claude login is used only when the key server has no key or cannot be reached,
+  or the Policy Server is too old.
 - Eval GUI: Dream-1's key can come from the key server. Where the key server has no key, or cannot be reached, a working
   key on this station is used. A paused key is not replaced. Needs the matching Policy Server.
 - Robot config: `offline_policies` lists the Policy Server models, LLMs included, that offline mode picks from. It

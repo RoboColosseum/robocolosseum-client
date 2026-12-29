@@ -608,7 +608,7 @@ def check_key_server():
         names = {name for name, _ in offline_policies()}
         models = {name: m for name, m in models.items() if name in names}
     KEY_OK.clear()
-    CLAUDE_LOGIN[0] = False  # for trials; the review feedback falls back to the login by itself
+    CLAUDE_LOGIN[0] = False  # for trials; the review feedback picks its own key
     status = {m['provider']: m['status'] for m in models.values()}
     needs_dream = 'dream' in needed_providers()
     if needs_dream:
@@ -1440,10 +1440,26 @@ def generate_feedback(eid: str, body: dict):
     prompt = FEEDBACK_PROMPT.format(task=a.get('task', {}).get('instruction', ''), scene=a.get('scene', '') or '-',
                                     factors=factors,
                                     sides='\n'.join(sides), preference=body.get('preference') or 'not chosen')
+    # The key server may hold a relay key when the config calls Claude on a relay, so it is not used then.
+    if key_server_config() is None or relay_url('anthropic'):
+        return {'feedback': feedback_with_local_key(prompt)}
+    text, error, local = key_server.write_feedback(ARGS.server_dir, ARGS.server_config, prompt, eid)
+    if text:
+        return {'feedback': text}
+    if not local:
+        raise HTTPException(502, f'Feedback generation failed: {error}')
+    try:
+        return {'feedback': feedback_with_local_key(prompt)}
+    except HTTPException as e:  # say why this station's own key or login was used at all
+        raise HTTPException(502, f"{error}. This station's own Claude key or login was tried instead: {e.detail}")
+
+
+def feedback_with_local_key(prompt):
+    """Feedback written with this station's own Anthropic key, or its Claude Code login when it has none."""
     # With a relay, KEYS holds the relay key: use an official key from the keys file, if there is one.
     key = source_env(ARGS.llm_keys).get('ANTHROPIC_API_KEY') if relay_url('anthropic') else KEYS.get('anthropic')
     if not key:
-        return {'feedback': feedback_via_claude_code(prompt)}
+        return feedback_via_claude_code(prompt)
     import anthropic
     client = anthropic.Anthropic(api_key=key, timeout=120)
     try:
@@ -1459,7 +1475,7 @@ def generate_feedback(eid: str, body: dict):
     text = ''.join(b.text for b in response.content if b.type == 'text').strip()
     if response.stop_reason == 'refusal' or not text:
         raise HTTPException(502, 'No feedback was written; edit the observations and try again')
-    return {'feedback': text}
+    return text
 
 
 def feedback_via_claude_code(prompt):
