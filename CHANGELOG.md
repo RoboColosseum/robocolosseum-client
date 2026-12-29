@@ -21,6 +21,8 @@ All notable changes are listed here. See `VERSIONING.md` for the versioning rule
 - `.gitignore` covers dated backups (`*.bak-*`), a linked `.venv` and `.DS_Store`, so a station checkout stays clean.
 - `adapter_config.model_overrides`: adapter settings, such as step limits, for one model's trials only.
 - YAM: `adapter_config.camera_fps` (30 or 15). 15 lets three cameras share one USB 2 bus, for testing.
+- Robot config: `max_trial_steps` defaults to 1200 instead of 800, in the examples too, to match the limit the Router now
+  assigns to Open trials. A station config that sets 800 keeps it until it is edited.
 
 ### Added
 - YAM: optional `adapter_config.start_poses` moves both arms to a fixed pose before a given model takes over.

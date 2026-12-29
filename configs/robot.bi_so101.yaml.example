@@ -67,6 +67,6 @@ adapter_config:
   # return_step_deg: 1.5
 recording: true
 skip_upload: false
-max_trial_steps: 800
+max_trial_steps: 1200
 # test: true bypasses all hardware, including calibration checks.
 test: false

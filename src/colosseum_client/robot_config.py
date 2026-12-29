@@ -42,7 +42,7 @@ class RobotClientConfig:
     dataset_url: str = ""
     dataset_token: str = field(default="", repr=False)
     dataset_token_file: str = ""
-    max_trial_steps: int = 800
+    max_trial_steps: int = 1200
     instruction: str = ""
     control_hz: int = 15
     deadline_ms: int = 30000

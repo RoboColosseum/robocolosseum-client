@@ -60,7 +60,7 @@ adapter_config:
   camera_timeout_ms: 1000
 recording: true
 skip_upload: false
-max_trial_steps: 800
+max_trial_steps: 1200
 evaluation_dir: local/eval_runs
 # test: true bypasses all hardware, including calibration checks.
 test: false

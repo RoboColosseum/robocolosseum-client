@@ -275,7 +275,7 @@ the same port. Evaluation uses a **Client token**, not an Admin or Policy token.
 Each trial starts only after the operator confirms the initial scene; reset objects
 and robot pose as appropriate before A, B, or the next Fine-tuning trial. Press Enter
 during execution to end a trial normally; Ctrl-C marks an interrupted session.
-`max_trial_steps` controls Open trials and defaults to 800 steps (about 53 seconds
+`max_trial_steps` controls Open trials and defaults to 1200 steps (about 80 seconds
 at 15 Hz, plus inference and recording overhead). Fine-tuning limits come from the
 server task configuration, whose default is 2700 steps. These are step limits,
 not wall-clock timeouts.

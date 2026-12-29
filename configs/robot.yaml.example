@@ -43,7 +43,7 @@ policy_server_url: ws://localhost:8000
 # instruction: ""
 
 ## Open Track step limit. Fine-tuning uses the Router task limit.
-# max_trial_steps: 800
+# max_trial_steps: 1200
 
 ## --- Optional: hardware ---
 
