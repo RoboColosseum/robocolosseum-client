@@ -2,6 +2,10 @@
 
 All notable changes are listed here. See `VERSIONING.md` for the versioning rules.
 
+## Unreleased
+
+- `.gitignore` covers dated backups (`*.bak-*`), a linked `.venv` and `.DS_Store`, so a station checkout stays clean.
+
 ## v1.0.1 — 2026-12-17
 
 First versioned baseline. No functional change from the previous `main`; this release adds the versioning policy and aligns the package version with the tag.
