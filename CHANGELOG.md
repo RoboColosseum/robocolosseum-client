@@ -14,7 +14,8 @@ All notable changes are listed here. See `VERSIONING.md` for the versioning rule
 - `scripts/run_nscc_eval.sh`: starts the relays to the VLAs hosted on NSCC, the local Policy Server and the eval GUI.
 - On a station with config sync, the config files cannot change while an evaluation runs, however it was started: `run_nscc_eval.sh`,
   the eval GUI, `record_evals.py`, `colosseum-robot`, `colosseum-rover-ui` and `local_check` hold colosseum-sync's lock, and an
-  update that a power cut left half done is undone before they read a config. Nothing changes on other computers.
+  update that a power cut left half done is undone before they read a config. They do not start when
+  config sync is installed but its command is missing. Nothing changes on other computers.
 
 ## v1.0.1 — 2026-12-17
 

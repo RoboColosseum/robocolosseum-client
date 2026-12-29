@@ -47,14 +47,19 @@ def test_does_not_start_when_config_sync_refuses(tmp_path):
     assert done.returncode == 1 and "may not fit together" in done.stderr and "--policy-dir" not in done.stderr
 
 
-@pytest.mark.parametrize("sync, warns", [(None, False), ("#!/bin/sh\necho used > $HOME/launched\n", True)])
-def test_runs_as_before_without_config_sync_or_with_an_old_one(tmp_path, sync, warns):
-    done, launched = run(tmp_path, sync=sync)
+def test_runs_as_before_without_config_sync(tmp_path):
+    done, launched = run(tmp_path)
     assert launched is None and "pass --policy-dir" in done.stderr
-    assert ("too old" in done.stdout) is warns
+
+
+def test_does_not_start_when_config_sync_is_installed_but_its_command_is_gone(tmp_path):
+    (tmp_path / ".config/colosseum").mkdir(parents=True)
+    (tmp_path / ".config/colosseum/sync.json").write_text("{}")
+    done, _ = run(tmp_path)
+    assert done.returncode == 1 and "Install config sync again" in done.stderr and "--policy-dir" not in done.stderr
 
 
 @pytest.mark.parametrize("arguments, words", [(["--help"], "Options:"), (["--nonsense"], "unknown option")])
-def test_help_and_mistakes_need_no_lock(tmp_path, arguments, words):
-    done, launched = run(tmp_path, *arguments, sync=SYNC)
-    assert launched is None and words in done.stdout + done.stderr
+def test_help_and_mistakes(tmp_path, arguments, words):
+    done, _ = run(tmp_path, *arguments)
+    assert words in done.stdout + done.stderr and "COLOSSEUM_SCRIPT_HELD_BY" not in done.stdout
