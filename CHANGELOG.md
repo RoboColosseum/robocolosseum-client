@@ -10,6 +10,12 @@ All notable changes are listed here. See `VERSIONING.md` for the versioning rule
   again at the start of each evaluation.
 - Eval GUI: Dream-1's key can come from the key server. Where the key server has no key, or cannot be reached, a working
   key on this station is used. A paused key is not replaced. Needs the matching Policy Server.
+- Robot config: `offline_policies` lists the Policy Server models, LLMs included, that offline mode picks from. It
+  replaces the temporary `OFFLINE_INCLUDE_LLM` variable.
+- Eval GUI and `scripts/record_evals.py`: `--mixed-open` allows A or B to run on a connected remote worker. The GUI then
+  shows a Mixed pool / Local only switch.
+- Eval GUI: the Keys check asks for the OpenRouter key when a configured model needs it, and offline only for the keys
+  that the offline policies need.
 - `scripts/finish_yam_setup.sh`: one-time system setup for a YAM station that uses a uv `.venv` (CAN and RealSense udev rules, I2RT SDK).
 - `scripts/run_nscc_eval.sh`: starts the relays to the VLAs hosted on NSCC, the local Policy Server and the eval GUI.
 - `.gitignore` covers dated backups (`*.bak-*`), a linked `.venv` and `.DS_Store`, so a station checkout stays clean.
