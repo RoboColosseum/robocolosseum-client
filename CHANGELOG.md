@@ -12,6 +12,7 @@ All notable changes are listed here. See `VERSIONING.md` for the versioning rule
   key on this station is used. A paused key is not replaced. Needs the matching Policy Server.
 - `scripts/finish_yam_setup.sh`: one-time system setup for a YAM station that uses a uv `.venv` (CAN and RealSense udev rules, I2RT SDK).
 - `scripts/run_nscc_eval.sh`: starts the relays to the VLAs hosted on NSCC, the local Policy Server and the eval GUI.
+- `.gitignore` covers dated backups (`*.bak-*`), a linked `.venv` and `.DS_Store`, so a station checkout stays clean.
 
 ## v1.0.1 — 2026-12-17
 
