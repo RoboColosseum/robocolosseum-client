@@ -18,6 +18,7 @@ All notable changes are listed here. See `VERSIONING.md` for the versioning rule
   that the offline policies need.
 - `scripts/finish_yam_setup.sh`: one-time system setup for a YAM station that uses a uv `.venv` (CAN and RealSense udev rules, I2RT SDK).
 - `scripts/run_nscc_eval.sh`: starts the relays to the VLAs hosted on NSCC, the local Policy Server and the eval GUI.
+  A setup that is already running, or was left behind, is stopped first; one that is recording an evaluation only with `--force`.
 - `.gitignore` covers dated backups (`*.bak-*`), a linked `.venv` and `.DS_Store`, so a station checkout stays clean.
 - `adapter_config.model_overrides`: adapter settings, such as step limits, for one model's trials only.
 - YAM: `adapter_config.camera_fps` (30 or 15). 15 lets three cameras share one USB 2 bus, for testing.
