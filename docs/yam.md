@@ -107,7 +107,8 @@ not remove the separately installed SDK. Install ffmpeg for recording/export.
 
 For evaluations with the VLAs served from NSCC, `bash scripts/run_nscc_eval.sh -e yam --check` verifies this
 installation and the Policy Server's, and lists what is missing with the command that fixes it. It starts
-nothing. The launcher runs the same check before every evaluation. It uses `.venv`, not a conda environment.
+nothing. The launcher runs the same check before every evaluation. It also warns when the key server refuses this
+station, cannot be reached, or has no enabled key for an LLM. It uses `.venv`, not a conda environment.
 
 Fill in the Router URL/token, camera serials, two CAN channel names, and your
 calibrated gripper `[closed, open]` raw motor positions. Fill the three

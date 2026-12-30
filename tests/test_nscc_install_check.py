@@ -23,6 +23,8 @@ class RuntimeConfig:
             raise ValueError('models must be nonempty')
 '''
 
+KEY_SERVER = 'key_server:\n  url: http://keys.example:9180\n  device_id: {}   # comment\n'
+
 
 def executable(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -238,6 +240,49 @@ def test_busy_ports_and_an_offline_job_block_a_start_but_not_the_check(tmp_path)
         result = station.run('--check')
     assert result.returncode == 0, result.stderr
     assert f'NOTE: Port {port} is in use' in result.stdout and 'NOTE: colosseum-yam is offline' in result.stdout
+
+
+def use_key_server(station, reply, device='station-7'):
+    """Give the station a key_server section, and a key_status command that prints this reply."""
+    example = station.server_config.with_name(station.server_config.name + '.example')
+    example.write_text(example.read_text() + KEY_SERVER.format('yam-station-i'))
+    station.server_config.write_text(station.server_config.read_text() + KEY_SERVER.format(device))
+    station.module('colosseum_policy_server.key_status',
+                   f'import sys\nassert sys.argv[1] == "--config"\nprint({reply!r})\n')
+
+
+def test_the_copy_suggestion_mentions_the_key_server_id(tmp_path):
+    station = Station(tmp_path)
+    use_key_server(station, '{}')
+    station.server_config.unlink()
+    report = station.blocked()
+    assert len(problems(report)) == 1 and "set key_server.device_id in it to this station's registered ID" in report
+
+
+@pytest.mark.parametrize('name', ['configs/local-runtime-yam.yaml', 'configs/mine.yaml'])
+def test_a_placeholder_key_server_id_is_reported(tmp_path, name):
+    station = Station(tmp_path)
+    use_key_server(station, 'not asked', device='"yam-station-i"')
+    if not name.endswith('yam.yaml'):
+        station.server_config.rename(station.policy / name)
+    result = station.run('--check', '--server-config', name)
+    assert result.returncode == 1 and len(problems(result.stderr)) == 1
+    assert "still the example's placeholder: yam-station-i" in result.stderr and 'WARNING' not in result.stdout
+
+
+@pytest.mark.parametrize('reply, warning', [
+    ('{"models": {"m": {"provider": "openai", "status": "enabled"}}, "vla_models": {}}', None),
+    ('{"models": {"m": {"provider": "openai", "status": "paused"}, "n": {"provider": "xai", "status": "no_key"}}}',
+     'WARNING: openai is paused on the key server: m\nWARNING: xai has no key on the key server: n\n'),
+    ('{"error": "key server: unreachable: no answer", "models": {}}', 'WARNING: key server: unreachable: no answer - '),
+    ('{"error": "key server: unauthorized: refused"}', 'WARNING: key server: unauthorized: refused - '),
+    ('', 'WARNING: could not ask the key server')])
+def test_key_server_trouble_only_warns(tmp_path, reply, warning):
+    station = Station(tmp_path)
+    use_key_server(station, reply)
+    result = station.run('--check')
+    assert result.returncode == 0 and not result.stderr, result.stderr
+    assert (warning in result.stdout) if warning else ('WARNING' not in result.stdout)
 
 
 def test_help_documents_the_check():

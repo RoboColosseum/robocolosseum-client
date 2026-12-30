@@ -5,6 +5,7 @@
 # folder next to that checkout; both need their own .venv (a conda environment is not used).
 # Nothing starts until the installation is verified: both .venv folders, the packages this robot needs,
 # and both configs. All problems are listed together, each with its fix; nothing is installed for you.
+# Trouble with the LLM key server is only a warning, as the VLAs run without it.
 # On YAM it also relays 127.0.0.1:9160 and 9161 to the Praxis and Optimist services on the GPU host
 # ($TS_HOST, same ports), which run outside the NSCC job: their status is reported, but the script
 # does not wait for them.
@@ -135,6 +136,9 @@ problem() {   # problem WHAT FIX...: each FIX is one line, a command to paste wh
 not_ready() {   # like problem, for what changes from run to run: --check only notes it
     if [ "$CHECK" -eq 1 ]; then echo "NOTE: $1"; else problem "$@"; fi
 }
+key_device() {   # key_device CONFIG: the key_server.device_id of a Policy Server config, if it has one
+    awk '/^[^[:space:]#]/ { found = /^key_server:/ } found && $1 == "device_id:" { print $2; exit }' "$1" | tr -d "\"'"
+}
 q() { printf '%q' "$1"; }
 import_error() {   # import_error DIR PYTHON MODULE: prints why MODULE does not import; nothing if it does
     local out
@@ -183,8 +187,11 @@ if [ "$POLICY_OK" -eq 1 ]; then
     fi
     if [ ! -f "$POLICY_DIR/$SERVER_CONFIG" ]; then
         if [ -f "$POLICY_DIR/$SERVER_CONFIG.example" ]; then
+            fixes=("$IN_POLICY cp $(q "$SERVER_CONFIG.example") $(q "$SERVER_CONFIG")")
+            [ -z "$(key_device "$POLICY_DIR/$SERVER_CONFIG.example")" ] \
+                || fixes+=("then set key_server.device_id in it to this station's registered ID")
             problem "Missing Policy Server config $POLICY_DIR/$SERVER_CONFIG. Copy the example, then fill in this station's values:" \
-                "$IN_POLICY cp $(q "$SERVER_CONFIG.example") $(q "$SERVER_CONFIG")"
+                "${fixes[@]}"
         else
             problem "Missing Policy Server config $POLICY_DIR/$SERVER_CONFIG, and it has no .example." \
                 "Pass --server-config, or update the checkout: $IN_POLICY git pull --ff-only"
@@ -257,9 +264,24 @@ def check(load):
 '
 SERVER_PORT=""
 UNCHECKED=()
+ASK_KEY_SERVER=0
 if [ -f "$POLICY_DIR/$SERVER_CONFIG" ]; then
     SERVER_PORT=$(awk '$1 == "port:" { print $2; exit }' "$POLICY_DIR/$SERVER_CONFIG")
     SERVER_PORT=${SERVER_PORT:-8000}
+    # The key server refuses the examples' placeholder IDs, and then no LLM can run.
+    device=$(key_device "$POLICY_DIR/$SERVER_CONFIG")
+    if [ -n "$device" ]; then
+        ASK_KEY_SERVER=1
+        for example in "$POLICY_DIR"/configs/*.example; do
+            if [ -f "$example" ] && [ "$(key_device "$example")" = "$device" ]; then
+                ASK_KEY_SERVER=0
+                problem "key_server.device_id is still the example's placeholder: $device" \
+                    "In $POLICY_DIR/$SERVER_CONFIG set key_server.device_id to this station's registered ID," \
+                    "or remove the key_server section if this station does not use the key server"
+                break
+            fi
+        done
+    fi
 fi
 if [ "$POLICY_OK" -eq 0 ] || [ -z "$SERVER_PORT" ]; then
     UNCHECKED+=("$SERVER_CONFIG")
@@ -268,6 +290,26 @@ from colosseum_policy_server.local_runtime import RuntimeConfig
 check(lambda: RuntimeConfig.from_yaml(sys.argv[1]))
 ' "$SERVER_CONFIG" 2>&1 >/dev/null); then
     problem "The Policy Server rejects its config: $err" "Edit $POLICY_DIR/$SERVER_CONFIG"
+elif [ "$ASK_KEY_SERVER" -eq 1 ]; then
+    # Only warnings: the VLAs run without the key server. This asks for the status; no key is fetched.
+    (cd "$POLICY_DIR" && "$POLICY_PY" -m colosseum_policy_server.key_status --config "$SERVER_CONFIG" 2>/dev/null || true) \
+        | "$POLICY_PY" -c '
+import json, sys
+try:
+    reply = json.loads(sys.stdin.read().strip().splitlines()[-1])
+    if reply.get("error"):
+        print("WARNING:", reply["error"], "- LLMs may not run.")
+    else:
+        off = {}
+        for name, m in {**reply["models"], **reply.get("vla_models", {})}.items():
+            if m["status"] != "enabled":
+                off.setdefault((m["provider"] or "unknown provider", m["status"]), []).append(name)
+        for (provider, status), names in off.items():
+            why = "is paused" if status == "paused" else "has no key"
+            print(f"WARNING: {provider} {why} on the key server:", ", ".join(names))
+except (IndexError, KeyError, TypeError, ValueError, AttributeError):
+    print("WARNING: could not ask the key server which LLM keys are enabled; the Policy Server may need an update.")
+' || true
 fi
 if [ "$CLIENT_OK" -eq 0 ] || [ ! -f "$CLIENT_DIR/$ROBOT_CONFIG" ]; then
     UNCHECKED+=("$ROBOT_CONFIG")
