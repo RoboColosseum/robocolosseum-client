@@ -24,11 +24,14 @@ All notable changes are listed here. See `VERSIONING.md` for the versioning rule
 
 ### Added
 - Eval GUI and `scripts/run_nscc_eval.sh`: at start, local evaluations not touched for 7 days are deleted, except those waiting for review, submission or upload. `--keep-days N` changes the limit; 0 turns it off.
+- `scripts/run_nscc_eval.sh` verifies the installation before it starts anything: both `.venv` folders, the packages this
+  robot needs (I2RT included) and both configs. It lists every problem at once, each with its fix. `--check` only checks.
 - YAM: optional `adapter_config.start_poses` moves both arms to a fixed pose before a given model takes over.
 - Local inference: when the Policy Server asks for `history` (Optimist on YAM), the Client waits until the arms are still before each request, which also carries the last 1.5 s of arm states and camera frames. All frames go as JPEG. It is not recorded. Release together with the matching Policy Server.
 
 ### Impact on stations
 - **Old local evaluations are now deleted when the Eval GUI starts.** Copy recordings you want to keep out of `evaluation_dir`, or start with `--keep-days 0`.
+- `scripts/run_nscc_eval.sh` now refuses to start when a needed package is missing from the Client's `.venv`. Run it with `--check` after updating.
 - Otherwise none, unless `start_poses` is set or the assigned model asks for history.
 
 ## v1.0.1 — 2026-12-17
