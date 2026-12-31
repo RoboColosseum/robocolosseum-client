@@ -87,12 +87,40 @@ calibration, thermal protection, or the return-to-zero behavior.
 Capture these lines from the **Client** terminal, not the Policy Server worker
 log. For example, append `2>&1 | tee -a yam-client.log` to the usual Client command.
 
+## New station laptop
+
+Check out this repository and `robocolosseum-policy-server` side by side, then start the launcher in a terminal:
+
+```bash
+bash scripts/run_nscc_eval.sh -e yam
+```
+
+It first runs `scripts/setup_station.sh`, which lists what is missing and asks before it installs anything:
+
+- `ffmpeg` and `build-essential` (sudo asks for your password), and `uv` in `~/.local/bin`
+- both `.venv` folders at the locked versions, and the I2RT SDK
+- a udev rule that keeps the RealSense cameras awake, and one that names the CAN adapters `can_left` and
+  `can_right` and starts them at 1 Mbit/s
+
+For the CAN rule you choose the **left** arm's adapter from a list. If you cannot tell them apart, unplug the
+right arm's adapter and press Enter. `--can-left-serial SERIAL` answers this in advance. A CAN rule that is
+already in `/etc/udev/rules.d` is never changed; to choose again, delete `99-yam-can.rules` and rerun.
+Stop every program that uses the arms first. The setup itself never moves them.
+
+Later runs skip what is installed. After a failed step, fix the cause and rerun. Without a terminal it prints the
+commands and stops. `--skip-setup` starts without this step. It does not create the robot config, gripper
+calibration, `~/.config/colosseum/key.secret` or `~/.dreamlabs/credentials`; it only says which files are missing.
+SO-101 stations use the same script, without the I2RT and udev steps.
+
+Camera serials in the config are librealsense `serial_number`s. `lsusb` and sysfs show the ASIC serial instead,
+which does not open the camera; the setup warns when the config has one of those.
+
 ## Install and configure the robot host
 
 From the `colosseum-client` checkout:
 
 ```bash
-uv sync --extra yam
+uv sync --locked --python 3.12 --extra yam
 # I2RT is installed separately because its native/motor dependencies are rig-specific.
 # Its ruckig source build requires the upstream build constraint shown here.
 uv pip install --python .venv/bin/python --build-constraint <(echo 'scikit-build-core<0.10') \

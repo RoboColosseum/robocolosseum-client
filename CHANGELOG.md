@@ -16,7 +16,10 @@ All notable changes are listed here. See `VERSIONING.md` for the versioning rule
   shows a Mixed pool / Local only switch.
 - Eval GUI: the Keys check asks for the OpenRouter key when a configured model needs it, and offline only for the keys
   that the offline policies need.
-- `scripts/finish_yam_setup.sh`: one-time system setup for a YAM station that uses a uv `.venv` (CAN and RealSense udev rules, I2RT SDK).
+- `scripts/setup_station.sh`: installs what a new station laptop needs, after asking: system packages, uv, both `.venv`
+  folders and, on YAM, the I2RT SDK and the CAN and RealSense udev rules. `scripts/run_nscc_eval.sh` runs it first;
+  `--skip-setup` turns that off. `scripts/finish_yam_setup.sh` now only calls it.
+- `uv.lock` covers the `gui` and `earth-rover` extras again, so `uv sync --locked` works.
 - `scripts/run_nscc_eval.sh`: starts the relays to the VLAs hosted on NSCC, the local Policy Server and the eval GUI.
 - `.gitignore` covers dated backups (`*.bak-*`), a linked `.venv` and `.DS_Store`, so a station checkout stays clean.
 - `adapter_config.model_overrides`: adapter settings, such as step limits, for one model's trials only.
@@ -29,6 +32,8 @@ All notable changes are listed here. See `VERSIONING.md` for the versioning rule
 
 ### Impact on stations
 - **Old local evaluations are now deleted when the Eval GUI starts.** Copy recordings you want to keep out of `evaluation_dir`, or start with `--keep-days 0`.
+- `scripts/run_nscc_eval.sh` asks to install missing software before it starts. Started without a terminal, it stops and
+  prints the commands instead; pass `--skip-setup` to start anyway.
 - Otherwise none, unless `start_poses` is set or the assigned model asks for history.
 
 ## v1.0.1 — 2026-12-17

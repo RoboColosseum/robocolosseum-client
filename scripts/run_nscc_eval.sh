@@ -6,6 +6,7 @@
 # On YAM it also relays 127.0.0.1:9160 and 9161 to the Praxis and Optimist services on the GPU host
 # ($TS_HOST, same ports), which run outside the NSCC job: their status is reported, but the script
 # does not wait for them.
+# On a new laptop it first installs what is missing, after asking (scripts/setup_station.sh).
 #
 #   bash scripts/run_nscc_eval.sh                  # this station's policies only
 #   bash scripts/run_nscc_eval.sh --mixed-open     # also allow remote inference (mixed Open Track)
@@ -35,6 +36,8 @@
 #                                (default: configs/robot.<embodiment>.yaml)
 #   --keep-days N                delete local evaluations not touched for N days at start (default: 7;
 #                                0 keeps all); those waiting for review, submission or upload stay
+#   --skip-setup                 do not look for missing software, or offer to install it
+#   --can-left-serial SERIAL     first run on YAM: USB serial of the left arm's CAN adapter (default: ask)
 # Environment: TS_HOST (default colosseum-<embodiment>).
 # LLM keys: entered and checked on the GUI's Setup page (kept in robocolosseum-client/local/llm-keys.env).
 # Logs: robocolosseum-client/local/logs/nscc-<embodiment>/
@@ -60,11 +63,13 @@ ROBOT_CONFIG=""
 KEEP_DAYS=""
 WAIT=300
 USE_SAM3=1
+SKIP_SETUP=0
+SETUP_ARGS=()
 CLIENT_DIR=$(dirname "$SCRIPT_DIR")
 POLICY_DIR="$(dirname "$CLIENT_DIR")/robocolosseum-policy-server"
 while [ $# -gt 0 ]; do
     case "$1" in
-        -e|--embodiment|--policy-dir|--client-dir|--wait|--server-config|--robot-config|--keep-days)
+        -e|--embodiment|--policy-dir|--client-dir|--wait|--server-config|--robot-config|--keep-days|--can-left-serial)
             [ -n "${2:-}" ] || die "$1 needs a value (see --help)" ;;
     esac
     case "$1" in
@@ -78,6 +83,8 @@ while [ $# -gt 0 ]; do
         --server-config) SERVER_CONFIG=$2; shift 2 ;;
         --robot-config) ROBOT_CONFIG=$2; shift 2 ;;
         --keep-days) KEEP_DAYS=$2; shift 2 ;;
+        --skip-setup) SKIP_SETUP=1; shift ;;
+        --can-left-serial) SETUP_ARGS=(--can-left-serial "$2"); shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; die "unknown option: $1" ;;
     esac
@@ -113,6 +120,13 @@ TS_HOST=${TS_HOST:-colosseum-$EMBODIMENT}
 SAM3_URL=http://$TS_HOST:$((REMOTE_BASE + 5))
 SERVER_CONFIG=${SERVER_CONFIG:-configs/local-runtime-${EMBODIMENT//_/-}.yaml}
 ROBOT_CONFIG=${ROBOT_CONFIG:-configs/robot.$EMBODIMENT.yaml}
+
+# ---------- first run: install what is missing ----------
+# Before the checks, which need it. CHECK is for a check-only mode, which must not install anything.
+if [ "$SKIP_SETUP" -eq 0 ] && [ "${CHECK:-0}" -eq 0 ]; then
+    bash "$SCRIPT_DIR/setup_station.sh" -e "$EMBODIMENT" --client-dir "$CLIENT_DIR" --policy-dir "$POLICY_DIR" \
+        --server-config "$SERVER_CONFIG" --robot-config "$ROBOT_CONFIG" "${SETUP_ARGS[@]}" || exit 1
+fi
 
 # ---------- checks ----------
 POLICY_DIR=$(cd "$POLICY_DIR" 2>/dev/null && pwd) || die "no $POLICY_DIR; pass --policy-dir"

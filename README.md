@@ -29,6 +29,9 @@ uv sync --extra <robot_type>
 .venv/bin/colosseum-robot configs/robot.yaml
 ```
 
+On an evaluation station (Ubuntu laptop) with the VLAs served from NSCC, `scripts/run_nscc_eval.sh` installs
+what is missing on its first run, after asking; see [YAM setup](docs/yam.md#new-station-laptop).
+
 Or install and run in one command:
 
 ```bash
