@@ -45,7 +45,7 @@ def serve(gui, monkeypatch, status, error='', vla=True, central=True, dream=None
     config = [{'name': name, 'model_type': 'llm'} for name in status] + [{'name': 'act'}] * vla
     (gui.ARGS.server_dir / 'server.yaml').write_text(yaml.safe_dump(
         {'models': config, **({'key_server': {'url': 'http://keys:9180'}} if central else {})}))
-    monkeypatch.setattr(gui.key_server, 'model_status', lambda *a: (status, dream, error))
+    monkeypatch.setattr(gui.key_server, 'model_status', lambda *a: (status, {'dream': dream} if dream else {}, error))
 
 
 # ---- which providers the Router is offered
@@ -120,13 +120,13 @@ def test_without_the_section_local_keys_are_used(gui, monkeypatch):
 
 # ---- asking the Policy Server's command
 @pytest.mark.parametrize('stdout, stderr, expected', [
-    ('noise\n' + json.dumps({'models': models(gpt='enabled')}), '', (models(gpt='enabled'), None, '')),
+    ('noise\n' + json.dumps({'models': models(gpt='enabled')}), '', (models(gpt='enabled'), {}, '')),
     (json.dumps({'error': 'no route', 'models': models(gpt='unreachable'),
                  'vla_models': {'dream-1': {'provider': 'dream', 'status': 'unreachable'}}}), '',
-     (models(gpt='unreachable'), 'unreachable', 'no route')),
-    (json.dumps({'error': 'no route'}), '', ({}, None, 'no route')),
-    ('', 'No module named colosseum_policy_server.key_status', ({}, None, 'update the Policy Server: it cannot say which keys are enabled')),
-    ('garbage', '', ({}, None, 'the key server check gave no usable answer'))])
+     (models(gpt='unreachable'), {'dream': 'unreachable'}, 'no route')),
+    (json.dumps({'error': 'no route'}), '', ({}, {}, 'no route')),
+    ('', 'No module named colosseum_policy_server.key_status', ({}, {}, 'update the Policy Server: it cannot say which keys are enabled')),
+    ('garbage', '', ({}, {}, 'the key server check gave no usable answer'))])
 def test_command_output(key_server, monkeypatch, stdout, stderr, expected):
     monkeypatch.setattr(key_server.subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout=stdout, stderr=stderr))
     assert key_server.model_status('.', 'c.yaml') == expected
@@ -177,3 +177,16 @@ def test_a_refused_station_is_not_hidden_by_its_own_dream_key(gui, monkeypatch):
     monkeypatch.setattr(gui, 'verify_key', lambda *a: (True, 'works'))
     gui.check_keys()
     assert gui.S.checks['keys']['status'] == 'fail' and 'refused this device' in gui.S.checks['keys']['detail']
+
+
+def test_macrocosm_key_row_comes_from_the_key_server(gui, monkeypatch):
+    serve(gui, monkeypatch, models(gpt='enabled'))
+    monkeypatch.setattr(gui.key_server, 'model_status', lambda *a: (models(gpt='enabled'), {'macrocosm-yam': 'enabled'}, ''))
+    config = yaml.safe_load((gui.ARGS.server_dir / 'server.yaml').read_text())
+    config['models'].append({'name': 'macrocosm-yam', 'model_type': 'vla', 'backend_options': {'backend': 'macrocosm'}})
+    (gui.ARGS.server_dir / 'server.yaml').write_text(yaml.safe_dump(config))
+    gui.check_keys()
+    row = next(row for row in gui.S.keys if row['provider'] == 'macrocosm-yam')
+    assert (row['label'], row['ok'], row['source']) == ('Macrocosm', True, 'Key server')
+    assert gui.S.checks['keys']['status'] == 'ok'
+    assert set(gui.trial_credentials()[0]) == {'openai'}  # the Policy Server fetches it itself
