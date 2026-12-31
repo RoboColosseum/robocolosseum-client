@@ -123,7 +123,9 @@ uv pip install --python .venv/bin/python -e '.[gui]'   # once
 - **API keys…** saves the OpenAI, xAI and Anthropic keys to `local/llm-keys.env` (owner-only).
   **Verify** checks each key with its provider, without spending tokens. The Router is offered
   only the LLMs whose key works. If a key fails, the card turns red and names it. The Anthropic
-  key is used both for the Claude policy and to write feedback.
+  key is used both for the Claude policy and to write feedback. With a `key_server` section in the
+  Policy Server config, feedback uses the key server's Anthropic key, and this station's own key only
+  when the key server has none or cannot be reached.
 - **Bring CAN up** asks for your password in a system pop-up. **Both arms respond** reads each
   motor's registers without powering it.
 - **STOP POLICY** (or Esc) ends the current run at once. Even an action already on its way is held

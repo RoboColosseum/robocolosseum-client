@@ -1392,6 +1392,7 @@ FACTORS = ('speed', 'smoothness', 'safety', 'precision')
 FACTOR_TEXT = {'A2': 'Policy A better', 'A1': 'Policy A slightly better', 'tie': 'tie',
                'B1': 'Policy B slightly better', 'B2': 'Policy B better', 'none': None}
 
+FEEDBACK_MODEL = 'claude-haiku-5-5'
 FEEDBACK_PROMPT = """You write the evaluator feedback for a blind A/B comparison of two robot policies that
 attempted the same task. Turn the evaluator's own observations into clear, consistent feedback.
 
@@ -1446,18 +1447,20 @@ def generate_feedback(eid: str, body: dict):
     prompt = FEEDBACK_PROMPT.format(task=a.get('task', {}).get('instruction', ''), scene=a.get('scene', '') or '-',
                                     factors=factors,
                                     sides='\n'.join(sides), preference=body.get('preference') or 'not chosen')
-    # With a relay, KEYS holds the relay key: use an official key from the keys file, if there is one.
-    key = source_env(ARGS.llm_keys).get('ANTHROPIC_API_KEY') if relay_url('anthropic') else KEYS.get('anthropic')
+    key, central, problem = feedback_key(eid)
     if not key:
+        if not Path(claude_cli()).is_absolute():  # not installed
+            raise HTTPException(502, f'No Anthropic key to write the feedback with: {problem}')
         return {'feedback': feedback_via_claude_code(prompt)}
     import anthropic
     client = anthropic.Anthropic(api_key=key, timeout=120)
     try:
         response = client.messages.create(
-            model='claude-haiku-5-5', max_tokens=16000, output_config={'effort': 'low'},
+            model=FEEDBACK_MODEL, max_tokens=16000, output_config={'effort': 'low'},
             messages=[{'role': 'user', 'content': prompt}])
     except (anthropic.AuthenticationError, anthropic.PermissionDeniedError):
-        raise HTTPException(502, 'The Anthropic key was rejected; please check your keys on the Setup page')
+        raise HTTPException(502, "Anthropic rejected the key server's key; check it on the key server" if central
+                            else 'The Anthropic key was rejected; please check your keys on the Setup page')
     except anthropic.APIConnectionError:
         raise HTTPException(502, 'Could not reach Anthropic; check the internet connection')
     except anthropic.APIStatusError as e:
@@ -1468,9 +1471,23 @@ def generate_feedback(eid: str, body: dict):
     return {'feedback': text}
 
 
+def feedback_key(eid):
+    """(key, whether it is the key server's, why there is none) for writing feedback on Anthropic's official API."""
+    if relay_url('anthropic'):  # KEYS and the key server hold the relay's key: use an official one from the keys file
+        return source_env(ARGS.llm_keys).get('ANTHROPIC_API_KEY'), False, 'add one to the keys file'
+    own = KEYS.get('anthropic')
+    if key_server_config() is None:
+        return own, False, 'add one on the Setup page'
+    key, problem, local = key_server.fetch_key(ARGS.server_dir, ARGS.server_config, 'anthropic', FEEDBACK_MODEL,
+                                               f'feedback-{eid}')
+    if key:
+        return key, True, ''
+    return (own if local else None), False, problem
+
+
 def feedback_via_claude_code(prompt):
     try:
-        out = subprocess.run([claude_cli(), '-p', '--model', 'claude-haiku-5-5', '--output-format', 'text',
+        out = subprocess.run([claude_cli(), '-p', '--model', FEEDBACK_MODEL, '--output-format', 'text',
                               '--tools', '', '--effort', 'low'], input=prompt, capture_output=True, text=True,
                              timeout=180, cwd=tempfile.gettempdir(), env={**os.environ, **CLAUDE_ENV})
     except (OSError, subprocess.TimeoutExpired) as e:
