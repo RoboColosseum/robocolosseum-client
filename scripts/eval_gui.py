@@ -504,6 +504,8 @@ LLM_PROVIDERS = ('openai', 'xai', 'anthropic', 'google', 'openrouter')
 # LLM providers whose models can be reached through OpenRouter instead (llm_endpoint: openrouter). DeepSeek
 # always is: model_provider names openrouter for it.
 VIA_OPENROUTER = ('alibaba', 'moonshot')
+# VLAs whose key the Policy Server fetches from the key server: backend -> (provider, label).
+VLA_KEYS = {'dreamlabs': ('dream', 'Dream Labs · Dream-1'), 'macrocosm': ('macrocosm_yam', 'Macrocosm')}
 DREAM_CREDENTIALS = Path.home() / '.dreamlabs/credentials'
 KEYS = {}        # provider -> key, loaded from --llm-keys
 KEY_OK = set()   # providers whose key passed the last verification
@@ -547,8 +549,8 @@ def needed_providers():
     for m in models:
         options = m.get('backend_options') or {}
         provider = model_provider(str(m.get('name', ''))) if m.get('model_type', 'vla') != 'vla' else None
-        if options.get('backend') == 'dreamlabs':
-            needed.add('dream')
+        if options.get('backend') in VLA_KEYS:
+            needed.add(VLA_KEYS[options['backend']][0])
         elif provider in VIA_OPENROUTER and options.get('llm_endpoint') == 'openrouter':
             needed.add('openrouter')
         elif provider in PROVIDERS:
@@ -606,16 +608,17 @@ def key_server_config():
 def check_key_server():
     """Keys check for a Policy Server that fetches them. A provider without a key there, or with the key server
     unreachable, uses this station's key if it works. Only providers with a usable key are offered to the Router."""
-    models, dream, error = key_server.model_status(ARGS.server_dir, ARGS.server_config)
+    models, vla, error = key_server.model_status(ARGS.server_dir, ARGS.server_config)
     if OFFLINE[0]:  # only the models offline mode can pick
         names = {name for name, _ in offline_policies()}
         models = {name: m for name, m in models.items() if name in names}
     KEY_OK.clear()
     CLAUDE_LOGIN[0] = False  # for trials; the review feedback falls back to the login by itself
     status = {m['provider']: m['status'] for m in models.values()}
-    needs_dream = 'dream' in needed_providers()
-    if needs_dream:
-        status['dream'] = dream or 'no_key'  # an older Policy Server uses only this station's key
+    needed, vla_labels = needed_providers(), dict(VLA_KEYS.values())
+    for provider in vla_labels:
+        if provider in needed:
+            status[provider] = vla.get(provider) or 'no_key'  # an older Policy Server uses only this station's key
     rows, local = [], {}
     for p, s in status.items():
         ok, msg, source = s == 'enabled', key_server.STATUS.get(s, s), 'Key server'
@@ -624,7 +627,7 @@ def check_key_server():
             msg, source = f"{works} ({msg})", 'API key'
             if ok:
                 local[p] = KEYS[p]
-        rows.append({'provider': p, 'label': PROVIDERS[p][0] if p in PROVIDERS else p.title(),
+        rows.append({'provider': p, 'label': PROVIDERS[p][0] if p in PROVIDERS else vla_labels.get(p, p.title()),
                      'ok': ok, 'msg': msg, 'source': source})
     KEY_SERVER.clear()
     KEY_SERVER.update(key_server.credentials(models, local))
@@ -633,7 +636,7 @@ def check_key_server():
         S.touch()
     # An unreachable key server is no problem while this station's own keys work. One that refuses this station is.
     problems = [f'Key server: {error}'] if error and not (local and 'unreachable' in status.values()) else []
-    problems += [f"{r['label']} key: {r['msg']}" for r in rows if r['provider'] == 'dream' and not r['ok']]
+    problems += [f"{r['label']} key: {r['msg']}" for r in rows if r['provider'] in vla_labels and not r['ok']]
     if problems:
         return S.set_check('keys', 'fail', 'Please check your keys: ' + '; '.join(problems) + '.')
     off = key_server.left_out(key_server.with_local(models, local))

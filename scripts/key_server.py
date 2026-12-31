@@ -26,28 +26,29 @@ def enabled(raw):
 
 
 def model_status(server_dir, server_config, timeout=45):
-    """(models, dream, error): each configured LLM's {'provider', 'status'}, and Dream-1's status or None when the
-    Policy Server is too old to say, asked from the key server just now. Both can come with an error."""
+    """(models, vla, error): each configured LLM's {'provider', 'status'}, and the status of each provider a VLA
+    takes its key from (Dream-1's dream, Macrocosm's macrocosm_yam; none when the Policy Server is too old to say),
+    asked from the key server just now. Both can come with an error."""
     command = [shutil.which('uv') or 'uv', 'run', '--no-sync', 'python', '-m',
                'colosseum_policy_server.key_status', '--config', str(server_config)]
     try:
         done = subprocess.run(command, cwd=server_dir, capture_output=True, text=True, timeout=timeout,
                               stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        return {}, None, 'the key server check took too long'
+        return {}, {}, 'the key server check took too long'
     except OSError as exc:
-        return {}, None, f'could not run the key server check ({type(exc).__name__})'
+        return {}, {}, f'could not run the key server check ({type(exc).__name__})'
     if 'No module named colosseum_policy_server.key_status' in done.stderr:
-        return {}, None, 'update the Policy Server: it cannot say which keys are enabled'
+        return {}, {}, 'update the Policy Server: it cannot say which keys are enabled'
     try:
         reply = json.loads(done.stdout.strip().splitlines()[-1])
         error = str(reply.get('error', ''))
         models = {str(name): {'provider': str(m['provider']), 'status': str(m['status'])}
                   for name, m in (reply.get('models', {}) if error else reply['models']).items()}
-        dream = next((str(m['status']) for m in reply.get('vla_models', {}).values() if m['provider'] == 'dream'), None)
-        return models, dream, error
+        vla = {str(m['provider']): str(m['status']) for m in reply.get('vla_models', {}).values()}
+        return models, vla, error
     except (IndexError, KeyError, TypeError, ValueError, AttributeError):
-        return {}, None, 'the key server check gave no usable answer'
+        return {}, {}, 'the key server check gave no usable answer'
 
 
 def _names(models):
