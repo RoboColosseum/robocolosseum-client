@@ -7,7 +7,8 @@ not replaced: pausing takes a provider out of evaluations. A provider without an
 none of its models is assigned.
 
 The Policy Server's key_status command asks the key server for its providers. It holds this station's secret for
-the encrypted exchange; no key is fetched.
+the encrypted exchange; no key is fetched. Only the review feedback, which the eval GUI writes itself, fetches a
+key (`fetch_key`), through the Policy Server's own key client.
 """
 import json
 import shutil
@@ -19,6 +20,22 @@ PLACEHOLDER = 'from-key-server'  # sent in place of a key; the Policy Server nev
 STATUS = {'enabled': 'enabled', 'paused': 'paused on the key server', 'no_key': 'no key on the key server',
           'unreachable': 'key server not reachable'}
 LOCAL = ('no_key', 'unreachable')  # statuses for which this station's own key is used
+
+# Run in the Policy Server's environment, which has the key client. The key is only written to the pipe.
+FETCH_KEY = '''
+import asyncio, json, sys
+from colosseum_policy_server.key_client import LOCAL_KEY_CODES, KeyServerError, fetch_key
+from colosseum_policy_server.local_runtime import RuntimeConfig
+path, provider, model, run_id = sys.argv[1:]
+try:
+    config = RuntimeConfig.from_yaml(path).key_server
+    result = {'key': asyncio.run(fetch_key(config, provider=provider, model=model, run_id=run_id))}
+except KeyServerError as exc:
+    result = {'error': str(exc), 'local': exc.code in LOCAL_KEY_CODES}
+except (OSError, ValueError) as exc:
+    result = {'error': str(exc), 'local': False}
+print(json.dumps(result))
+'''
 
 
 def enabled(raw):
@@ -49,6 +66,24 @@ def model_status(server_dir, server_config, timeout=45):
         return models, vla, error
     except (IndexError, KeyError, TypeError, ValueError, AttributeError):
         return {}, {}, 'the key server check gave no usable answer'
+
+
+def fetch_key(server_dir, server_config, provider, model, run_id, timeout=45):
+    """(key, error, local): a provider's key from the key server, or why there is none and whether this station's
+    own key may be used instead (not when the key is paused or the station is refused)."""
+    command = [shutil.which('uv') or 'uv', 'run', '--no-sync', 'python', '-c', FETCH_KEY,
+               str(server_config), provider, model, run_id]
+    try:
+        done = subprocess.run(command, cwd=server_dir, capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)
+        reply = json.loads(done.stdout.strip().splitlines()[-1])
+        return str(reply.get('key', '')), str(reply.get('error', '')), bool(reply.get('local'))
+    except subprocess.TimeoutExpired:
+        return '', 'the key server took too long', True
+    except OSError as exc:
+        return '', f'could not ask the key server ({type(exc).__name__})', True
+    except (IndexError, TypeError, ValueError, AttributeError):
+        return '', 'the key server request gave no usable answer', False
 
 
 def _names(models):

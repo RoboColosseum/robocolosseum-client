@@ -190,3 +190,35 @@ def test_macrocosm_key_row_comes_from_the_key_server(gui, monkeypatch):
     assert (row['label'], row['ok'], row['source']) == ('Macrocosm', True, 'Key server')
     assert gui.S.checks['keys']['status'] == 'ok'
     assert set(gui.trial_credentials()[0]) == {'openai'}  # the Policy Server fetches it itself
+
+
+# ---- the key that writes the review feedback
+@pytest.mark.parametrize('reply, own, expected', [
+    (('central', '', False), 'own', ('central', True)),
+    (('', 'no key', True), 'own', ('own', False)),
+    (('', 'paused', False), 'own', (None, False)),
+    (('', 'no key', True), None, (None, False))])
+def test_feedback_key_comes_from_the_key_server_first(gui, monkeypatch, reply, own, expected):
+    serve(gui, monkeypatch, models(gpt='enabled'))
+    monkeypatch.setattr(gui, 'relay_url', lambda provider: None)
+    monkeypatch.setattr(gui, 'KEYS', {'anthropic': own} if own else {})
+    monkeypatch.setattr(gui.key_server, 'fetch_key', lambda *a: reply)
+    key, central, problem = gui.feedback_key('eval-1')
+    assert (key, central) == expected and problem == reply[1]
+
+
+def test_feedback_without_a_key_server_uses_the_stations_key(gui, monkeypatch):
+    serve(gui, monkeypatch, models(gpt='enabled'), central=False)
+    monkeypatch.setattr(gui, 'relay_url', lambda provider: None)
+    monkeypatch.setattr(gui, 'KEYS', {'anthropic': 'own'})
+    monkeypatch.setattr(gui.key_server, 'fetch_key', lambda *a: pytest.fail('asked the key server'))
+    assert gui.feedback_key('eval-1')[:2] == ('own', False)
+
+
+@pytest.mark.parametrize('stdout, expected', [
+    ('{"key": "k"}', ('k', '', False)),
+    ('{"error": "no key", "local": true}', ('', 'no key', True)),
+    ('', ('', 'the key server request gave no usable answer', False))])
+def test_fetch_key_output(key_server, monkeypatch, stdout, expected):
+    monkeypatch.setattr(key_server.subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout=stdout, stderr=''))
+    assert key_server.fetch_key('.', 'server.yaml', 'anthropic', 'claude-haiku-5-5', 'feedback-1') == expected
