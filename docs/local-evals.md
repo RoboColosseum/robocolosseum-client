@@ -156,6 +156,7 @@ cd ~/colosseum-client
 ```
 
 If a `uv sync` removed it, reinstall it as in [YAM setup](yam.md#install-and-configure-the-robot-host).
+With the VLAs served from NSCC, `bash scripts/run_nscc_eval.sh --check` checks this and the rest of the installation.
 
 ## 1. Start CAN and check the GPU (Terminal 1)
 
