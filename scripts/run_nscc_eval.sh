@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run an evaluation on this laptop with the VLAs served from NSCC: the five relays, the local Policy
-# Server, then the web GUI (http://127.0.0.1:8770). Ctrl-C stops everything. Start the robot's NSCC
+# Server, then the web GUI (http://127.0.0.1:8770). Ctrl-C stops everything. A setup that is already
+# running, or was left behind, is stopped first. Start the robot's NSCC
 # job first (TUNNEL=tailscale). It uses the Client checkout it is in and the robocolosseum-policy-server
 # folder next to that checkout; both need their .venv synced.
 # On YAM it also relays 127.0.0.1:9160 and 9161 to the Praxis and Optimist services on the GPU host
@@ -22,6 +23,8 @@
 # "Mixed pool" switch in its header to go back to local-only for an evaluation.
 #
 # Options:
+#   --force                      also replace a setup that is recording an evaluation: its run ends and
+#                                the arms return to their start pose first (without it: refused)
 #   -e, --embodiment so101|yam|bi_so101   robot on this laptop (default: the only configs/robot.<embodiment>.yaml)
 #   --mixed-open, --mix-open     allow remote inference: mixed Open Track through the Router
 #   --offline                    no Router, nothing uploaded (testing only)
@@ -50,11 +53,61 @@ healthy() {
     reply=$(curl -s -m 5 "http://127.0.0.1:$1/healthz" 2>/dev/null || true)
     case "$reply" in *'"ok"'*) return 0 ;; *) return 1 ;; esac
 }
+# This user's processes whose program or script is one of $1 (a regex), one pid a line. Never this
+# script itself, what started it, or its own children.
+running() {
+    ps -axo pid=,ppid=,uid=,args= | awk -v me=$$ -v uid="$(id -u)" -v names="$1" '
+        { pid = $1; parent[pid] = $2; owner = $3
+          $1 = $2 = $3 = ""; sub(/^ +/, "")
+          if (owner == uid && $0 ~ ("^([^ ]*/)?([Pp]ython[0-9.]*|bash|sh)( -[^ ]+)* ([^ ]*/)?(" names ")( |$)")) found[pid] = 1 }
+        END {
+            for (p = me; p > 1; p = parent[p]) skip[p] = 1
+            for (pid in found) {
+                for (p = pid; p > 1 && p != me; p = parent[p]);
+                if (p != me && !(pid in skip)) print pid
+            }
+        }'
+}
+# Ask the processes named $1 to stop and wait up to $2 seconds. Fails if some are still there.
+stop_and_wait() {
+    local pids until=$((SECONDS + $2))
+    pids=$(running "$1")
+    [ -n "$pids" ] || return 0
+    kill -TERM $pids 2>/dev/null || true
+    while [ -n "$(running "$1")" ]; do
+        [ "$SECONDS" -lt "$until" ] || return 1
+        sleep 1
+    done
+}
+stop_running_setup() {
+    local gui='eval_gui[.]py' launcher='run_nscc_eval[.]sh'
+    local rest='colosseum-policy-local|policy_server_relay[.]py' pids
+    [ -n "$(running "$gui|$launcher|$rest")" ] || return 0
+    # The GUI answers 409 here during an evaluation. Otherwise this only clears its last message.
+    if [ "$FORCE" -eq 0 ] && [ -n "$(running "$gui")" ] && [ "$(curl -s -m 5 -o /dev/null \
+            -w '%{http_code}' -X POST http://127.0.0.1:8770/api/eval/reset || true)" = 409 ]; then
+        die "an evaluation is being recorded in the setup that is already running. Finish it at" \
+            "http://127.0.0.1:8770, or pass --force to end it now."
+    fi
+    echo "Stopping the setup that is already running..."
+    # The GUI first, and never with KILL: it ends a run and brings the arms back before it exits.
+    stop_and_wait "$gui" 180 || die "the running eval GUI (pid $(running "$gui" | xargs)) did not stop in 180 s." \
+        "It may still be moving the arms; check the robot before you kill it."
+    # Its launcher then stops its own Policy Server and relays. What is left had lost its launcher.
+    stop_and_wait "$launcher" 40 || die "the running $0 (pid $(running "$launcher" | xargs)) did not stop"
+    if ! stop_and_wait "$rest" 20; then
+        pids=$(running "$rest")
+        [ -z "$pids" ] || kill -KILL $pids 2>/dev/null || true
+        sleep 1
+    fi
+    echo "      Stopped."
+}
 sam3_up() { curl -sf -m 5 -o /dev/null "$SAM3_URL/openapi.json"; }   # SAM3 has no /healthz
 
 EMBODIMENT=""
 MIXED=0
 OFFLINE=0
+FORCE=0
 SERVER_CONFIG=""
 ROBOT_CONFIG=""
 KEEP_DAYS=""
@@ -71,6 +124,7 @@ while [ $# -gt 0 ]; do
         -e|--embodiment) EMBODIMENT=$2; shift 2 ;;
         --mixed-open|--mix-open) MIXED=1; shift ;;
         --offline) OFFLINE=1; shift ;;
+        --force) FORCE=1; shift ;;
         --policy-dir) POLICY_DIR=$2; shift 2 ;;
         --client-dir) CLIENT_DIR=$2; shift 2 ;;
         --wait) WAIT=$2; shift 2 ;;
@@ -166,16 +220,6 @@ if [ "$USE_SAM3" -eq 1 ] && [ "$EMBODIMENT" = so101 ]; then
     fi
 fi
 
-for i in 0 1 2 3 4; do
-    port_open $((LOCAL_BASE + i)) \
-        && die "port $((LOCAL_BASE + i)) is in use; stop old relays with: pkill -f policy_server_relay.py"
-done
-for r in "${EXTRA_RELAYS[@]}"; do
-    port_open "${r%%:*}" \
-        && die "port ${r%%:*} is in use; stop old relays with: pkill -f policy_server_relay.py"
-done
-port_open "$SERVER_PORT" && die "port $SERVER_PORT is in use; stop the Policy Server that is already running"
-
 if [ "$EMBODIMENT" != bi_so101 ] && command -v tailscale >/dev/null; then
     ts_line=$(tailscale status 2>/dev/null | awk -v h="$TS_HOST" '$2 == h' || true)
     [ -n "$ts_line" ] || die "$TS_HOST is not on your tailnet. Start the $EMBODIMENT job with TUNNEL=tailscale" \
@@ -183,11 +227,27 @@ if [ "$EMBODIMENT" != bi_so101 ] && command -v tailscale >/dev/null; then
     case "$ts_line" in *offline*) die "$TS_HOST is offline in 'tailscale status'; is the job still running?" ;; esac
 fi
 
+# ---------- stop a setup that is already running ----------
+# Last of the checks, so that a wrong option or config does not take down a working setup.
+stop_running_setup
+
+for i in 0 1 2 3 4; do
+    port_open $((LOCAL_BASE + i)) \
+        && die "port $((LOCAL_BASE + i)) is in use by another program"
+done
+for r in "${EXTRA_RELAYS[@]}"; do
+    port_open "${r%%:*}" \
+        && die "port ${r%%:*} is in use by another program"
+done
+port_open "$SERVER_PORT" && die "port $SERVER_PORT is in use by another program"
+
 # ---------- cleanup on exit ----------
 RELAY_PIDS=()
 SERVER_PID=""
 cleanup() {
-    trap - EXIT INT TERM
+    trap - EXIT
+    trap '' INT TERM HUP   # finish stopping, also when the terminal was closed
+    set +e
     if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
         echo "Stopping the Policy Server..."
         kill -TERM "$SERVER_PID" 2>/dev/null || true
@@ -200,7 +260,7 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM HUP
 mkdir -p "$LOG_DIR"
 
 # ---------- 1. relays ----------
