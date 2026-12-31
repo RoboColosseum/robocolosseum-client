@@ -78,6 +78,8 @@ class Laptop:
         subprocess.run([self.bin / 'uv', 'sync', 'dreamlabs'], cwd=self.policy, env=env, check=True)
         subprocess.run([self.bin / 'uv', 'sync', 'so101-eef'], cwd=self.client, env=env, check=True)
         (self.client / '.venv/site/i2rt.py').touch()
+        (self.root / 'Python.h').touch()
+        (self.client / '.venv/site/sysconfig.py').write_text(f'def get_path(name): return {str(self.root)!r}\n')
         for name in ('99-yam-can.rules', '99-realsense-no-autosuspend.rules'):
             (self.rules / name).write_text('mine\n')
         self.log.write_text('')

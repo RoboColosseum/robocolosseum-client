@@ -3,10 +3,10 @@
 # Server, then the web GUI (http://127.0.0.1:8770). Ctrl-C stops everything. Start the robot's NSCC
 # job first (TUNNEL=tailscale). It uses the Client checkout it is in and the robocolosseum-policy-server
 # folder next to that checkout; both need their .venv synced.
-# On a new laptop it first installs what is missing, after asking (scripts/setup_station.sh).
 # On YAM it also relays 127.0.0.1:9160 and 9161 to the Praxis and Optimist services on the GPU host
 # ($TS_HOST, same ports), which run outside the NSCC job: their status is reported, but the script
 # does not wait for them.
+# On a new laptop it first installs what is missing, after asking (scripts/setup_station.sh).
 #
 #   bash scripts/run_nscc_eval.sh                  # this station's policies only
 #   bash scripts/run_nscc_eval.sh --mixed-open     # also allow remote inference (mixed Open Track)
@@ -24,8 +24,6 @@
 #
 # Options:
 #   -e, --embodiment so101|yam|bi_so101   robot on this laptop (default: the only configs/robot.<embodiment>.yaml)
-#   --skip-setup                 do not look for missing software, or offer to install it
-#   --can-left-serial SERIAL     first run on YAM: USB serial of the left arm's CAN adapter (default: ask)
 #   --mixed-open, --mix-open     allow remote inference: mixed Open Track through the Router
 #   --offline                    no Router, nothing uploaded (testing only)
 #   --policy-dir DIR             Policy Server checkout (default: robocolosseum-policy-server next to the Client)
@@ -38,6 +36,8 @@
 #                                (default: configs/robot.<embodiment>.yaml)
 #   --keep-days N                delete local evaluations not touched for N days at start (default: 7;
 #                                0 keeps all); those waiting for review, submission or upload stay
+#   --skip-setup                 do not look for missing software, or offer to install it
+#   --can-left-serial SERIAL     first run on YAM: USB serial of the left arm's CAN adapter (default: ask)
 # Environment: TS_HOST (default colosseum-<embodiment>).
 # LLM keys: entered and checked on the GUI's Setup page (kept in robocolosseum-client/local/llm-keys.env).
 # Logs: robocolosseum-client/local/logs/nscc-<embodiment>/
@@ -58,13 +58,13 @@ sam3_up() { curl -sf -m 5 -o /dev/null "$SAM3_URL/openapi.json"; }   # SAM3 has 
 EMBODIMENT=""
 MIXED=0
 OFFLINE=0
-SKIP_SETUP=0
-SETUP_ARGS=()
 SERVER_CONFIG=""
 ROBOT_CONFIG=""
 KEEP_DAYS=""
 WAIT=300
 USE_SAM3=1
+SKIP_SETUP=0
+SETUP_ARGS=()
 CLIENT_DIR=$(dirname "$SCRIPT_DIR")
 POLICY_DIR="$(dirname "$CLIENT_DIR")/robocolosseum-policy-server"
 while [ $# -gt 0 ]; do
@@ -76,8 +76,6 @@ while [ $# -gt 0 ]; do
         -e|--embodiment) EMBODIMENT=$2; shift 2 ;;
         --mixed-open|--mix-open) MIXED=1; shift ;;
         --offline) OFFLINE=1; shift ;;
-        --skip-setup) SKIP_SETUP=1; shift ;;
-        --can-left-serial) SETUP_ARGS=(--can-left-serial "$2"); shift 2 ;;
         --policy-dir) POLICY_DIR=$2; shift 2 ;;
         --client-dir) CLIENT_DIR=$2; shift 2 ;;
         --wait) WAIT=$2; shift 2 ;;
@@ -85,6 +83,8 @@ while [ $# -gt 0 ]; do
         --server-config) SERVER_CONFIG=$2; shift 2 ;;
         --robot-config) ROBOT_CONFIG=$2; shift 2 ;;
         --keep-days) KEEP_DAYS=$2; shift 2 ;;
+        --skip-setup) SKIP_SETUP=1; shift ;;
+        --can-left-serial) SETUP_ARGS=(--can-left-serial "$2"); shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; die "unknown option: $1" ;;
     esac
