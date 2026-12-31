@@ -99,7 +99,9 @@ def test_gui_api_saves_and_restores_rating_and_rejects_boolean(review, monkeypat
     assert error.value.status_code == 400
     sent = []
     monkeypatch.setattr(module, 'router', lambda eid, action: sent.append(module.load(eid)) or 'submitted')
-    gui.act_eval(folder.name, {**body, 'action': 'submit'})
+    events = {run['id']: {'drop': 'no', 'damage': 'no', 'spill': 'not_applicable'}
+              for run in module.load(folder.name)['assignment']['runs']}  # a submit needs every event label
+    gui.act_eval(folder.name, {**body, 'b6': events, 'action': 'submit'})
     assert len(sent) == 1 and sent[0]['task_difficulty'] == 3
 
 

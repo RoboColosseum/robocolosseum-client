@@ -2,6 +2,10 @@
 
   .venv/bin/python scripts/record_evals.py configs/robot.yam-joint-llm.yaml --scene "..." [--instruction "..."]
 
+--mixed-open asks the Router for a mixed Open Track pair: each of A and B runs on this station's
+Policy Server or on a connected remote worker (colosseum-robot --mixed-open). A resumed eval keeps
+the mode the Router gave it.
+
 Same flow as colosseum-robot (Router assignment, A runs, reset, B runs), but it stops before the score prompts:
 no scores, preference, feedback, videos or datasets are sent. The Router only has the assignment
 (instruction, scene) and the run start/finish records. Then open the review page to score and Submit or Discard.
@@ -63,6 +67,8 @@ def main():
     p.add_argument('--scene')
     p.add_argument('--evaluator')
     p.add_argument('--resume', help='continue recording an eval interrupted before B finished')
+    p.add_argument('--mixed-open', action='store_true',
+                   help='one Open Track pool of local and connected remote policies (new evals only)')
     p.add_argument('--no-execute-action', action='store_true')
     a = p.parse_args()
     if a.resume and a.instruction is not None:
@@ -76,7 +82,8 @@ def main():
             sys.exit('Instruction cannot be empty.')
         config = replace(config, instruction=instruction)
     try:
-        eval_id = record(config, resume=a.resume, execute_action=not a.no_execute_action)
+        eval_id = record(config, resume=a.resume, execute_action=not a.no_execute_action,
+                         mixed_open=a.mixed_open and not a.resume)
     except KeyboardInterrupt:
         print('\nInterrupted. Run again and enter an instruction to start a new evaluation.')
         return
@@ -85,8 +92,11 @@ def main():
               f'Review: .venv/bin/python scripts/review_evals.py --config {a.config}  ->  http://127.0.0.1:8765')
 
 
-def record(config, *, resume=None, execute_action=True, ask=builtins.input):
-    """Record A then B, stopping before scoring. Returns the eval ID, or None if nothing was recorded."""
+def record(config, *, resume=None, execute_action=True, ask=builtins.input, mixed_open=False):
+    """Record A then B, stopping before scoring. Returns the eval ID, or None if nothing was recorded.
+
+    mixed_open requests a mixed local/remote pair for a new eval; on resume the Router's assignment
+    decides, so leave it False there."""
     root = Path(config.evaluation_dir).resolve()
     before = {m.parent.name for m in root.glob('*/manifest.json')}
     previous_pending = waiting(root) if not resume else []
@@ -104,7 +114,8 @@ def record(config, *, resume=None, execute_action=True, ask=builtins.input):
     ev.print = lambda *x, **k: None if x and str(x[0]).startswith('LeRobot dataset saved') else builtins.print(*x, **k)
 
     try:
-        ev.run_evaluation(config, track='open', resume=resume, execute_action=execute_action)
+        ev.run_evaluation(config, track='open', resume=resume, execute_action=execute_action,
+                          mixed_open=mixed_open)
     except Recorded:
         pass
     finally:

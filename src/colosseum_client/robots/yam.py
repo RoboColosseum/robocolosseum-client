@@ -192,7 +192,7 @@ class _RealSenseCamera:
     the local Policy Server; recordings and uploads stay RGB.
     """
 
-    def __init__(self, serial, timeout_ms, depth=False, *, continuous=False):
+    def __init__(self, serial, timeout_ms, depth=False, *, continuous=False, fps=30):
         try:
             import pyrealsense2 as rs
         except ImportError as exc:
@@ -202,9 +202,9 @@ class _RealSenseCamera:
         self.align = self.depth_scale = self.intrinsics = self._depth_m = None
         settings = rs.config()
         settings.enable_device(str(serial))
-        settings.enable_stream(rs.stream.color, 640, 480, rs.format.rgb8, 30)
+        settings.enable_stream(rs.stream.color, 640, 480, rs.format.rgb8, fps)
         if depth:
-            settings.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
+            settings.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, fps)
         try:
             self.profile = profile = self.pipeline.start(settings)
             if depth:
@@ -290,11 +290,11 @@ class YAMRobot(Robot):
         if depth and getattr(config, 'roboeval_state_hz', 0):
             raise ValueError('Continuous RoboEval RGB capture cannot be combined with depth inference')
         settings = dict(config.adapter_config)
-        allowed = {'left_channel', 'right_channel', 'left_gripper_limits',
+        allowed = {'left_channel', 'right_channel', 'camera_fps', 'left_gripper_limits',
                    'right_gripper_limits', 'joint_low', 'joint_high',
                    'left_gripper_calibration_offset', 'right_gripper_calibration_offset',
                    'joint_max_step', 'joint_step_mode', 'joint_limit_mode', 'joint_limit_margin', 'gripper_max_step',
-                   'zero_position_tolerance', 'camera_timeout_ms', 'depth_camera'}
+                   'zero_position_tolerance', 'camera_timeout_ms', 'depth_camera', 'start_poses'}
         if settings.keys() - allowed:
             raise ValueError(f'Unknown YAM settings: {sorted(settings.keys() - allowed)}')
         # Only a Policy Server that asks for depth (CaP-X models) turns it on.
@@ -336,6 +336,14 @@ class YAMRobot(Robot):
             raise ValueError('YAM requires joint_low < joint_high and positive joint_max_step')
         if np.any(self.low > 0) or np.any(self.high < 0):
             raise ValueError('YAM normal finish requires zero within all joint limits')
+        self.start_poses = settings.get('start_poses', {})
+        if not isinstance(self.start_poses, dict):
+            raise ValueError('start_poses must map a model runtime_profile, subfolder or URL to 14 values')
+        for key, pose in self.start_poses.items():
+            try:
+                self._validated_action(pose)
+            except ValueError as error:
+                raise ValueError(f'start_poses[{key!r}]: {error}') from None
         channels = [settings.get(f'{side}_channel') for side in ('left', 'right')]
         if any(not isinstance(c, str) or not c.strip() for c in channels) or channels[0] == channels[1]:
             raise ValueError('YAM requires distinct left_channel and right_channel')
@@ -358,6 +366,17 @@ class YAMRobot(Robot):
         timeout = settings.get('camera_timeout_ms', 1000)
         if type(timeout) is not int or not 1 <= timeout <= 10000:
             raise ValueError('camera_timeout_ms must be an integer in [1, 10000]')
+        # 15 lets three cameras share one USB 2 bus. Every control step waits for a new frame from
+        # each camera, so it also slows 30 Hz policies to about 15 Hz: for testing, not comparisons.
+        fps = settings.get('camera_fps', 30)
+        if type(fps) is not int or fps not in (15, 30):
+            raise ValueError('camera_fps must be 15 or 30')
+        continuous = bool(getattr(config, 'roboeval_state_hz', 0))
+        if continuous and fps != 30:
+            raise ValueError('Continuous RoboEval capture requires camera_fps: 30')
+        camera_options = {**({'continuous': True} if continuous else {}), **({'fps': fps} if fps != 30 else {})}
+        if fps != 30:
+            log.warning('YAM cameras run at %d FPS (adapter_config.camera_fps): 30 Hz policies move slower', fps)
         self._roboeval = None
         self._roboeval_calibration_error = None
         self._camera_serials = dict(config.cameras)
@@ -367,9 +386,9 @@ class YAMRobot(Robot):
         try:
             # Check cameras before enabling either arm. No automatic homing.
             for name in CAMERAS:
-                self.cameras[name] = (_RealSenseCamera(config.cameras[name], timeout, depth=True, **({'continuous': True} if getattr(config, 'roboeval_state_hz', 0) else {}))
+                self.cameras[name] = (_RealSenseCamera(config.cameras[name], timeout, depth=True, **camera_options)
                                       if name == self.depth_role
-                                      else _RealSenseCamera(config.cameras[name], timeout, **({'continuous': True} if getattr(config, 'roboeval_state_hz', 0) else {})))
+                                      else _RealSenseCamera(config.cameras[name], timeout, **camera_options))
                 self.cameras[name].read()
                 if getattr(config, "roboeval_setup", ""):
                     try:
@@ -714,6 +733,32 @@ class YAMRobot(Robot):
             except Exception:
                 log.exception('YAM command failure cleanup failed')
             raise
+
+    async def prepare_for_model(self, model, robot_call):
+        """Ramp to the start pose configured for the assigned model, if any.
+
+        Same speed, and same handling of a pose slightly past a limit, as the ramp
+        to zero in finish_trial. The path is linear in joint space and is not
+        collision-checked. Returns the matched start_poses key, or None.
+        """
+        key = next((key for key in (model.get('runtime_profile'), model.get('subfolder'), model.get('url'))
+                    if key in self.start_poses), None)
+        if key is None:
+            return None
+        print(f'YAM moving to the start pose configured for {key}. Keep clear.', flush=True)
+        pose = self._validated_action(self.start_poses[key])
+        measured = np.concatenate(await robot_call(self._read_positions))
+        start = np.clip(measured, np.r_[self.low[:6], 0, self.low[6:], 0], np.r_[self.high[:6], 1, self.high[6:], 1])
+        if np.any(np.abs(measured - start) > .05):
+            self._validated_action(measured)
+        increment = np.minimum(self.max_step, .15 / 30)
+        limits = np.r_[increment[:6], .01, increment[6:], .01]
+        intervals = max(1, int(np.ceil(np.max(np.abs(pose - start) / limits))))
+        for target in np.linspace(start, pose, intervals + 1)[1:]:
+            await robot_call(self._send_action, target)
+            await asyncio.sleep(1 / 30)
+        await asyncio.sleep(1.5)  # settle; a model that reads 1.5 s of history then starts from still arms
+        return key
 
     async def finish_trial(self, robot_call):
         """Return to zero; caller must gate execution and cancellation.

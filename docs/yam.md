@@ -128,6 +128,27 @@ collision avoidance or arrival at the original target. Trial recordings retain
 the original policy actions, not the clipped commands; use the clipping logs
 and measured observations when interpreting these recordings.
 
+`adapter_config.model_overrides` changes these settings for one model's trials. Its keys
+are a model's `url` (VLAs) or `name` (LLMs), and each value replaces the listed
+`adapter_config` entries while that model is assigned:
+
+```yaml
+adapter_config:
+  joint_step_mode: clip_commanded
+  gripper_max_step: 0.15
+  model_overrides:
+    https://huggingface.co/org/model:
+      gripper_max_step: 1
+```
+
+Every other model keeps the station's settings. Overrides apply to policies served by the
+local Policy Server; a remote worker's trial uses the station's settings. Looser limits
+allow faster motion, so check them on the real arms first.
+
+`adapter_config.camera_fps: 15` (default 30) lets three cameras share one USB 2 bus.
+Each control step waits for a new frame from every camera, so 30 Hz policies then run at
+about 15 Hz. Use it for testing, not for comparisons. RoboEval continuous capture needs 30.
+
 For MolmoAct2-style smoothing, set `adapter_config.joint_step_mode: interpolate`.
 Each policy target is expanded into linear intermediate commands at 30 Hz,
 starting from fresh SDK feedback. All intermediate commands are sent before
@@ -169,6 +190,24 @@ is reported as a shutdown failure; SDK shutdown is still attempted and the
 other arm and cameras are still closed. This does not make blocked native SDK
 calls cancellable. **I2RT close releases motor torque; it does not hold
 against gravity. Support/park the arms appropriately before shutdown.**
+
+## Start pose and history for a given model
+
+Optional `start_poses` in `adapter_config` moves both arms to a fixed pose before
+a given model takes over. Keys are matched against the assigned model's
+`runtime_profile`, `subfolder` or `url`; other models start where the arms are.
+The ramp is linear in joint space, at most 0.15 rad/s like the return to zero, is
+**not collision-checked**, and stops on Ctrl-C. It applies to local inference with
+action execution enabled. Optimist needs it: joint zero is an IK singularity for
+that model. The example config has its own YAM home pose. It changes the evaluation conditions, so record it in `scene`.
+
+A Policy Server can ask for `history` (Optimist does). Each request after the first
+then also carries the previous 45 control steps: all joint and gripper readings,
+and 16 frames per camera. For such a model every frame, the current ones too, is sent
+as JPEG at `jpeg_quality` whatever `image_encoding` says; use 90 for Optimist. Before each request the Client
+also waits until the arms are still (below 0.05 rad/s for 6 ticks, at most 2 s), as
+Optimist's own client does. History is never recorded. Uploads
+get larger, and Optimist may need up to 21 samples, so set `deadline_ms: 120000`.
 
 ## Normal-finish move to zero
 

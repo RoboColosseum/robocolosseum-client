@@ -1,14 +1,22 @@
-"""One-window eval station (YAM or SO101): setup checks, live A/B recording, then review and submit.
+"""One-window eval station (YAM, SO101 or bimanual SO101): setup checks, live A/B recording, then review and submit.
 
   .venv/bin/python scripts/eval_gui.py --config configs/robot.so101.yaml
+  .venv/bin/python scripts/eval_gui.py --config configs/robot.bi_so101.yaml --server-config configs/local-runtime-bi-so101.yaml
   open http://127.0.0.1:8770
 
 Needs the gui extra (uv pip install --python .venv/bin/python -e '.[gui]').
 It starts and stops the local Policy Server itself, keeps the LLM API keys in local/llm-keys.env
 (set and verified from the Setup page), and records with scripts/record_evals.py. Scoring and
 Submit/Discard reuse scripts/review_evals.py. Bound to 127.0.0.1 only.
-Offline mode (--offline, or the switch in the header) needs no internet: scripts/offline_router.py
-picks two local policies at random instead of the Router, and nothing is uploaded.
+Offline mode (--offline, or the switch in the header) needs no Router: scripts/offline_router.py
+picks two local policies at random instead, and nothing is uploaded. The robot config's
+offline_policies limits the choice, and can add LLMs (these still need the internet and a key).
+Remote inference (--mixed-open; online only): the Router picks A and B from one Open Track pool, and
+each runs on this station's Policy Server or on a connected remote worker, as with colosseum-robot
+--mixed-open. Only then does the header show a Mixed pool switch (to go local-only for an eval);
+without the flag every eval uses this station's policies. A resumed eval keeps its Router mode.
+At start it deletes evals not touched for 7 days (--keep-days N; 0 keeps all), except those waiting
+for review, submission or upload.
 """
 import argparse
 import asyncio
@@ -42,24 +50,52 @@ from PIL import Image
 HERE = Path(__file__).resolve().parent
 CLIENT = HERE.parent
 sys.path.insert(0, str(HERE))
+import key_server  # noqa: E402
 import offline_router as offline  # noqa: E402
 import record_evals  # noqa: E402
 import review_evals as rv  # noqa: E402
 
 import colosseum_client.evaluation as ev  # noqa: E402
+from colosseum_client.eval_cleanup import KEEP_DAYS, clean_old_evals  # noqa: E402
 from colosseum_client.robot_config import RobotClientConfig  # noqa: E402
 
 CAMS = rv.CAMS
 TOP = 'head_image'
-CAN_RESET = '/home/rc1/lerobot/i2rt/scripts/reset_all_can.sh'
-OFFLINE = [False]  # no internet: no Router, no uploads, two random local policies per eval
+# I2RT's reset_all_can.sh: $CAN_RESET_SCRIPT, else the rc1 rig's checkout, else a copy in local/.
+CAN_RESET = os.environ.get('CAN_RESET_SCRIPT') or next(
+    (p for p in ('/home/rc1/lerobot/i2rt/scripts/reset_all_can.sh', str(CLIENT / 'local/reset_all_can.sh'))
+     if Path(p).is_file()), str(CLIENT / 'local/reset_all_can.sh'))
+OFFLINE = [False]  # no Router, no uploads, two random local policies per eval
+MIXED = [False]    # online new evals: one Router pool of local and connected remote policies
+MIXED_ALLOWED = [False]  # --mixed-open: remote inference allowed, so the header switch is offered
 
 
 def so101():
-    return CONFIG.robot_type == 'so101'
+    """SO101-family rigs (one arm or bimanual): LeRobot Feetech arms and LeRobot cameras."""
+    return CONFIG.robot_type in ('so101', 'bi_so101')
+
+
+def so_arms():
+    """(label, port, LeRobot calibration id, calibration_dir) for each SO101 follower on this rig."""
+    settings = CONFIG.adapter_config
+    # The config gives a str; LeRobot calls Path methods on calibration_dir.
+    calibration_dir = Path(settings['calibration_dir']).expanduser() if settings.get('calibration_dir') else None
+    if CONFIG.robot_type == 'bi_so101':
+        return [(side, settings.get(f'{side}_port', ''), f"{settings.get('robot_id', '')}_{side}",
+                 calibration_dir) for side in ('left', 'right')]
+    return [('arm', settings.get('port', ''), settings.get('robot_id', ''), calibration_dir)]
+
+
+def so_hold(joints, gripper):
+    """The measured pose as a joint_position action (bimanual: left 5 + gripper, then right 5 + gripper)."""
+    if CONFIG.robot_type == 'bi_so101':
+        return np.r_[joints[:5], gripper[:1], joints[5:], gripper[1:]].astype(np.float32)
+    return np.r_[joints, gripper].astype(np.float32)
 
 
 def arms_word():
+    if CONFIG.robot_type == 'bi_so101':
+        return 'arms return to their start pose'
     return 'arm returns to its start pose' if so101() else 'arms return to zero'
 
 
@@ -274,14 +310,18 @@ def check_can(reset=False):
 
 
 def check_usb():
-    """SO101: the arm's USB serial adapter is plugged in and this user may open it."""
-    S.set_check('can', 'running', 'Looking for the arm’s USB adapter…')
-    port = CONFIG.adapter_config.get('port', '')
-    if not Path(port).exists():
-        return S.set_check('can', 'fail', f'{Path(port).name} not found. Check the arm’s USB cable.')
-    if not os.access(port, os.R_OK | os.W_OK):
-        return S.set_check('can', 'fail', f'No permission for {port}: run scripts/fix_serial_permissions.sh')
-    S.set_check('can', 'ok', f'USB adapter at {os.path.realpath(port)}')
+    """SO101: each arm's USB serial adapter is plugged in and this user may open it."""
+    S.set_check('can', 'running', 'Looking for the arm USB adapters…')
+    found = []
+    for label, port, _, _ in so_arms():
+        name = '' if label == 'arm' else f'{label} arm: '
+        if not port or not Path(port).exists():
+            return S.set_check('can', 'fail', f'{name}{Path(port).name or "no port configured"} not found. '
+                                              'Check the arm’s USB cable.')
+        if not os.access(port, os.R_OK | os.W_OK):
+            return S.set_check('can', 'fail', f'No permission for {port}: add yourself to the dialout group')
+        found.append(f'{name}{os.path.realpath(port)}')
+    S.set_check('can', 'ok', 'USB adapter at ' + ' · '.join(found))
 
 
 def check_arms():
@@ -323,39 +363,43 @@ def check_arms():
 
 
 def check_so101_arm():
-    """SO101: open the Feetech bus only (no cameras, no motor configuration, torque left as it is), compare the
+    """SO101: open each Feetech bus only (no cameras, no motor configuration, torque left as it is), compare the
     motors' calibration with the LeRobot calibration file, and read every position."""
     S.set_check('arms', 'running', 'Asking every motor to answer (no power to the motors)…')
-    settings = CONFIG.adapter_config
-    robot_id = settings.get('robot_id', '')
     try:
         from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
     except ImportError:
         return S.set_check('arms', 'fail', 'LeRobot is not installed in the client environment')
-    follower = SO101Follower(SO101FollowerConfig(port=settings.get('port', ''), id=robot_id, use_degrees=True,
-                                                 calibration_dir=settings.get('calibration_dir')))
-    if not follower.calibration:
-        return S.set_check('arms', 'fail', f'No calibration file for {robot_id} in {follower.calibration_dir}')
     if not HW.acquire(blocking=False):
         return S.set_check('arms', 'fail', 'The robot is busy (camera preview or an evaluation)')
+    results = []
     try:
-        try:
-            follower.bus.connect()
-        except Exception as e:
-            if 'Missing motor IDs' in str(e):
-                return S.set_check('arms', 'fail', 'The USB adapter answers but no motor does: '
-                                                   'is the arm’s power supply switched on?')
-            return S.set_check('arms', 'fail', f'{type(e).__name__}: {e}'[:300])
-        try:
-            if not follower.bus.is_calibrated:
-                return S.set_check('arms', 'fail', f'The motors’ calibration does not match {robot_id}.json. '
-                                                   'Restore it (lerobot-calibrate) before evaluating.')
-            positions = follower.bus.sync_read('Present_Position')
-        finally:
-            follower.bus.disconnect(disable_torque=False)
+        for label, port, robot_id, calibration_dir in so_arms():
+            name = '' if label == 'arm' else f'{label.capitalize()} arm: '
+            follower = SO101Follower(SO101FollowerConfig(port=port, id=robot_id, use_degrees=True,
+                                                         calibration_dir=calibration_dir))
+            if not follower.calibration:
+                return S.set_check('arms', 'fail', f'{name}no calibration file for {robot_id} in '
+                                                   f'{follower.calibration_dir}')
+            try:
+                follower.bus.connect()
+            except Exception as e:
+                if 'Missing motor IDs' in str(e):
+                    return S.set_check('arms', 'fail', f'{name}the USB adapter answers but no motor does: '
+                                                       'is the arm’s power supply switched on?')
+                return S.set_check('arms', 'fail', f'{name}{type(e).__name__}: {e}'[:300])
+            try:
+                if not follower.bus.is_calibrated:
+                    return S.set_check('arms', 'fail', f'{name}the motors’ calibration does not match '
+                                                       f'{robot_id}.json. Restore it (lerobot-calibrate) '
+                                                       'before evaluating.')
+                positions = follower.bus.sync_read('Present_Position')
+            finally:
+                follower.bus.disconnect(disable_torque=False)
+            results.append(f'{name}✓ {len(positions)}/{len(positions)} motors, calibrated ({robot_id})')
     finally:
         HW.release()
-    S.set_check('arms', 'ok', f'✓ {len(positions)}/{len(positions)} motors, calibrated ({robot_id})')
+    S.set_check('arms', 'ok', ' · '.join(results))
 
 
 def open_camera(name):
@@ -424,6 +468,10 @@ def offline_policies():
 def check_router():
     if OFFLINE[0]:
         names = [name for name, _ in offline_policies()]
+        absent = offline.missing(ARGS.server_dir / ARGS.server_config, CONFIG)
+        if absent:
+            return S.set_check('router', 'fail', f"offline_policies names {', '.join(absent)}, not in "
+                                                 f"{ARGS.server_config} with this robot's action contract")
         if len(names) < 2:
             return S.set_check('router', 'fail', f'Offline mode needs two local policies in {ARGS.server_config}; '
                                                  f"found {', '.join(names) or 'none'}")
@@ -433,7 +481,9 @@ def check_router():
     api = offline.RealEvalAPI(CONFIG)
     try:
         api.request('GET', '/tasks?robot_id=' + CONFIG.robot_type)
-        S.set_check('router', 'ok', f'Connected as {CONFIG.institution}')
+        S.set_check('router', 'ok', f'Connected as {CONFIG.institution}' + (
+            ' · mixed pool: A and B may run here or on a connected remote worker' if MIXED[0]
+            else ' · local policies only' if MIXED_ALLOWED[0] else ''))
     except Exception as e:
         S.set_check('router', 'fail', f'Cannot reach the Router: {type(e).__name__}: {e}'[:300])
     finally:
@@ -443,24 +493,198 @@ def check_router():
 # provider -> (label, variable in the keys file)
 PROVIDERS = {'openai': ('OpenAI · GPT', 'OPENAI_API_KEY'), 'xai': ('xAI · Grok', 'XAI_API_KEY'),
              'anthropic': ('Anthropic · Claude', 'ANTHROPIC_API_KEY'),
-             'openrouter': ('OpenRouter (optional)', 'OPENROUTER_API_KEY')}
+             'google': ('Google · Gemini', 'GEMINI_API_KEY'),
+             'dream': ('Dream Labs · Dream-1', 'DREAM_API_KEY'),
+             'openrouter': ('OpenRouter · Qwen, Kimi, DeepSeek', 'OPENROUTER_API_KEY')}
+# Older names still read from the keys file (the Gemini key used to be saved as GOOGLE_API_KEY).
+KEY_ALIASES = {'GEMINI_API_KEY': ('GOOGLE_API_KEY',)}
+# Keys the Client hands to the Policy Server per trial (llm_api_keys). The Dream key is not one: the
+# Policy Server gets it from the key server, or its Dream SDK reads DREAM_API_KEY or ~/.dreamlabs/credentials.
+LLM_PROVIDERS = ('openai', 'xai', 'anthropic', 'google', 'openrouter')
+# LLM providers whose models can be reached through OpenRouter instead (llm_endpoint: openrouter). DeepSeek
+# always is: model_provider names openrouter for it.
+VIA_OPENROUTER = ('alibaba', 'moonshot')
+# VLAs whose key the Policy Server fetches from the key server: backend -> (provider, label).
+VLA_KEYS = {'dreamlabs': ('dream', 'Dream Labs · Dream-1'), 'macrocosm': ('macrocosm-yam', 'Macrocosm')}
+DREAM_CREDENTIALS = Path.home() / '.dreamlabs/credentials'
 KEYS = {}        # provider -> key, loaded from --llm-keys
 KEY_OK = set()   # providers whose key passed the last verification
+KEY_SERVER = {}  # with a key server: provider to offer the Router -> this station's key, or a placeholder
 CLAUDE_LOGIN = [False]  # Claude runs on the Claude Code login (no Anthropic key saved) and it works
 
 
-def llm_policies():
-    """Whether the Policy Server config serves any cloud LLM policy (they are the ones that need API keys)."""
+def server_models():
+    """The models of the Policy Server config, or None when it cannot be read."""
     try:
         raw = yaml.safe_load((ARGS.server_dir / ARGS.server_config).read_text()) or {}
     except OSError:
-        return True
-    return any(m.get('model_type', 'vla') != 'vla' for m in raw.get('models') or [])
+        return None
+    return raw.get('models') or []
+
+
+def used_models():
+    """The models an evaluation can get: all of the Policy Server config, offline only those offline mode can
+    pick. None when the config cannot be read."""
+    models = server_models()
+    if models and OFFLINE[0]:
+        names = {name for name, _ in offline_policies()}
+        models = [m for m in models if m.get('name') in names]
+    return models
+
+
+def llm_policies():
+    """Whether an evaluation can get a cloud LLM policy (they are the ones that need API keys)."""
+    models = used_models()
+    return True if models is None else any(m.get('model_type', 'vla') != 'vla' for m in models)
+
+
+def needed_providers():
+    """Providers whose key a model an evaluation can get needs: an LLM by its name prefix (Qwen and Kimi through
+    OpenRouter when set so), Dream-1 by its dreamlabs backend. All of them when the config cannot be read."""
+    from colosseum_client.llm_credentials import model_provider
+    models = used_models()
+    if models is None:
+        return set(PROVIDERS)
+    needed = set()
+    for m in models:
+        options = m.get('backend_options') or {}
+        provider = model_provider(str(m.get('name', ''))) if m.get('model_type', 'vla') != 'vla' else None
+        if options.get('backend') in VLA_KEYS:
+            needed.add(VLA_KEYS[options['backend']][0])
+        elif provider in VIA_OPENROUTER and options.get('llm_endpoint') == 'openrouter':
+            needed.add('openrouter')
+        elif provider in PROVIDERS:
+            needed.add(provider)
+    return needed
+
+
+def use_config_key_names(path):
+    """Read each provider's key from the variable the robot config names (llm_api_keys: env:NAME)."""
+    raw = (yaml.safe_load(Path(path).read_text()) or {}).get('llm_api_keys') or {}
+    for provider, value in raw.items():
+        if provider in PROVIDERS and isinstance(value, str) and value.startswith('env:'):
+            PROVIDERS[provider] = (PROVIDERS[provider][0], value[4:])
+
+
+def relay_url(provider):
+    """The relay (OpenAI-style .../v1) that this provider's models are called on, or None for its official API."""
+    from colosseum_client.llm_credentials import API_URLS, model_provider
+    for m in server_models() or []:
+        options, url = m.get('backend_options') or {}, str(m.get('url', '')).rstrip('/')
+        if (m.get('model_type') == 'llm' and model_provider(str(m.get('name', ''))) == provider
+                and options.get('llm_endpoint', 'router') == 'router' and not options.get('api_base_url')
+                and urlsplit(url).hostname != urlsplit(API_URLS[provider]).hostname):
+            return url if urlsplit(url).path.strip('/') else url + '/v1'
+    return None
+
+
+def dream_platform_url():
+    """Dream's platform URL as its SDK resolves it: the environment, then the credentials file, then production."""
+    url = os.environ.get('DREAM_API_URL') or source_env(DREAM_CREDENTIALS).get('DREAM_API_URL')
+    return (url or 'https://platform.dreamlabs.ai').rstrip('/')
+
+
+def save_dream_credentials(key):
+    """Put the key in the Dream SDK's credentials file (owner-only), keeping its other lines (e.g. URLs)."""
+    lines = [ln for ln in (DREAM_CREDENTIALS.read_text().splitlines() if DREAM_CREDENTIALS.exists() else [])
+             if not re.match(r'\s*(export\s+)?DREAM_API_KEY=', ln)]
+    lines.append(f'DREAM_API_KEY={key}')
+    DREAM_CREDENTIALS.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(DREAM_CREDENTIALS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    os.chmod(DREAM_CREDENTIALS, 0o600)
+
+
+def key_server_config():
+    """The Policy Server config when it fetches LLM keys from a central key server, else None."""
+    try:
+        raw = yaml.safe_load((ARGS.server_dir / ARGS.server_config).read_text())
+    except OSError:
+        return None
+    return raw if key_server.enabled(raw) else None
+
+
+def check_key_server():
+    """Keys check for a Policy Server that fetches them. A provider without a key there, or with the key server
+    unreachable, uses this station's key if it works. Only providers with a usable key are offered to the Router."""
+    models, vla, error = key_server.model_status(ARGS.server_dir, ARGS.server_config)
+    if OFFLINE[0]:  # only the models offline mode can pick
+        names = {name for name, _ in offline_policies()}
+        models = {name: m for name, m in models.items() if name in names}
+    KEY_OK.clear()
+    CLAUDE_LOGIN[0] = False  # for trials; the review feedback falls back to the login by itself
+    status = {m['provider']: m['status'] for m in models.values()}
+    needed, vla_labels = needed_providers(), dict(VLA_KEYS.values())
+    for provider in vla_labels:
+        if provider in needed:
+            status[provider] = vla.get(provider) or 'no_key'  # an older Policy Server uses only this station's key
+    rows, local = [], {}
+    for p, s in status.items():
+        ok, msg, source = s == 'enabled', key_server.STATUS.get(s, s), 'Key server'
+        if s in key_server.LOCAL and KEYS.get(p):
+            ok, works = verify_key(p, KEYS[p])
+            msg, source = f"{works} ({msg})", 'API key'
+            if ok:
+                local[p] = KEYS[p]
+        rows.append({'provider': p, 'label': PROVIDERS[p][0] if p in PROVIDERS else vla_labels.get(p, p.title()),
+                     'ok': ok, 'msg': msg, 'source': source})
+    KEY_SERVER.clear()
+    KEY_SERVER.update(key_server.credentials(models, local))
+    with S.lock:
+        S.keys = rows
+        S.touch()
+    # An unreachable key server is no problem while this station's own keys work. One that refuses this station is.
+    problems = [f'Key server: {error}'] if error and not (local and 'unreachable' in status.values()) else []
+    problems += [f"{r['label']} key: {r['msg']}" for r in rows if r['provider'] in vla_labels and not r['ok']]
+    if problems:
+        return S.set_check('keys', 'fail', 'Please check your keys: ' + '; '.join(problems) + '.')
+    off = key_server.left_out(key_server.with_local(models, local))
+    if off and OFFLINE[0]:  # no Router to leave them out: offline mode picks from all of its policies
+        return S.set_check('keys', 'fail', f"No usable key for {', '.join(off)}, which offline mode can pick.")
+    left_out = f" Left out of evaluations, no usable key: {', '.join(off)}." if off else ''
+    if models and not KEY_SERVER:
+        return S.set_check('keys', 'fail', 'No LLM key is enabled on the key server or works on this station.' + left_out)
+    if not status:
+        return S.set_check('keys', 'ok', 'Not needed by these policies.')
+    own = f" This station's own key is used for: {', '.join(r['label'] for r in rows if r['provider'] in local)}." if local else ''
+    S.set_check('keys', 'ok', (f'Key server: {error}.' if error else 'Keys come from the key server.') + own + left_out)
+
+
+def trial_credentials():
+    """The LLM keys and account logins to offer for a recording."""
+    if key_server_config() is not None:
+        return dict(KEY_SERVER), {}
+    return ({p: KEYS[p] for p in KEY_OK if p in KEYS and p in LLM_PROVIDERS},
+            {'anthropic': 'claude-code'} if CLAUDE_LOGIN[0] else {})
+
+
+def vla_policies():
+    """Whether an evaluation can get any policy that needs no LLM key."""
+    return any(m.get('model_type', 'vla') == 'vla' for m in used_models() or [])
 
 
 def verify_key(provider, key):
     """List models with the key: proves it is accepted without spending tokens. Returns (ok, message)."""
     try:
+        relay = relay_url(provider) if provider in LLM_PROVIDERS else None
+        if relay:  # a relay key: never sent to the official API, nor an official key to the relay
+            r = httpx.get(relay + '/models', headers={'Authorization': f'Bearer {key}'}, timeout=20)
+            if r.status_code in (401, 403):
+                return False, 'rejected by the relay'
+            return (True, 'works') if r.is_success else (False, f'error {r.status_code} from the relay')
+        if provider == 'google':
+            r = httpx.get('https://generativelanguage.googleapis.com/v1beta/models', params={'pageSize': 1},
+                          headers={'x-goog-api-key': key}, timeout=20)
+            if r.status_code in (400, 401, 403):  # Google answers an invalid key with 400 API_KEY_INVALID
+                return False, 'rejected'
+            return (True, 'works') if r.is_success else (False, f'error {r.status_code}')
+        if provider == 'dream':
+            r = httpx.get(dream_platform_url() + '/v1/models', headers={'Authorization': f'Bearer {key}'},
+                          timeout=20)
+            if r.status_code in (401, 403):
+                return False, 'rejected'
+            return (True, 'works') if r.is_success else (False, f'error {r.status_code}')
         if provider == 'anthropic':
             import anthropic
             try:
@@ -496,31 +720,35 @@ def claude_login():
 
 
 def check_keys():
-    if OFFLINE[0]:
+    required = needed_providers()  # providers a model in the Policy Server config (offline: its policies) needs
+    if OFFLINE[0] and not required and not llm_policies():
         with S.lock:
             S.keys = []
             S.touch()
-        return S.set_check('keys', 'ok', 'Not needed offline: cloud LLM policies are left out.')
+        return S.set_check('keys', 'ok', 'Not needed offline: no cloud LLM or Dream-1 among the offline policies.')
     S.set_check('keys', 'running', 'Checking each API key with its provider…')
-    needed = llm_policies()
+    if key_server_config() is not None:
+        return check_key_server()
+    KEY_SERVER.clear()
+    needed = llm_policies() or bool(required)
     rows, problems = [], []
     CLAUDE_LOGIN[0] = False
     for provider, (label, _) in PROVIDERS.items():
         key = KEYS.get(provider, '')
-        if not key and provider == 'openrouter':  # optional: never required
+        if not key and provider == 'openrouter' and provider not in required:
             KEY_OK.discard(provider)
             rows.append({'provider': provider, 'label': label, 'ok': True, 'msg': 'optional, not set', 'source': ''})
             continue
-        if not key and not needed and provider != 'anthropic':
-            continue  # no LLM policy to serve; only Claude matters, for the review feedback
+        if not key and provider not in required and provider != 'anthropic':
+            continue  # no policy here needs it; Claude always matters, for the review feedback
         ok, msg = verify_key(provider, key) if key else (False, 'missing')
         (KEY_OK.add if ok else KEY_OK.discard)(provider)
         shown = 'API key' if key else ''  # how it authenticates; no part of a key leaves this process
-        if provider == 'anthropic' and not key:
+        if provider == 'anthropic' and not key and not relay_url(provider):
             ok, msg = claude_login()
             CLAUDE_LOGIN[0], shown = ok, 'Claude Code login'
         rows.append({'provider': provider, 'label': label, 'ok': ok, 'msg': msg, 'source': shown})
-        if not ok:
+        if not ok and provider in required:
             problems.append(f'{label}: {msg}' if shown == 'Claude Code login' else f'{label} key {msg}')
     with S.lock:
         S.keys = rows
@@ -528,8 +756,9 @@ def check_keys():
     if problems and needed:
         return S.set_check('keys', 'fail', 'Please check your keys: ' + '; '.join(problems) + '.')
     if not needed:
-        return S.set_check('keys', 'ok', 'Not needed by these policies (no cloud LLM). Claude writes the review '
-                                         'feedback' + ('.' if not problems else ' once a key or login works.'))
+        feedback = any(row['provider'] == 'anthropic' and row['ok'] for row in rows)
+        return S.set_check('keys', 'ok', 'Not needed by these policies (no cloud LLM or Dream-1). Claude writes the '
+                                         'review feedback' + ('.' if feedback else ' once a key or login works.'))
     S.set_check('keys', 'ok', 'All keys work' + (' (Claude via the Claude Code login)' if CLAUDE_LOGIN[0] else ''))
 
 
@@ -545,6 +774,8 @@ def save_keys(new):
     for provider, key in KEYS.items():
         lines.append(f'export {PROVIDERS[provider][1]}={shlex.quote(key)}')
         os.environ[PROVIDERS[provider][1]] = key
+    if isinstance(new.get('dream'), str) and new['dream'].strip():
+        save_dream_credentials(KEYS['dream'])  # where the running Policy Server's Dream SDK reads it
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, 'w') as f:
@@ -754,7 +985,9 @@ class HeldRecorder(ev.TrialRecorder):
             return super().close()
         finally:
             if so101() and S.run['phase'] in ('running', 'stopping', 'saving'):
-                S.set_run(phase='homing', message='Returning the arm to its start pose…')
+                S.set_run(phase='homing', message=('Returning the arms to their start pose…'
+                                                   if CONFIG.robot_type == 'bi_so101'
+                                                   else 'Returning the arm to its start pose…'))
 
 
 def install_hooks():
@@ -783,8 +1016,8 @@ def install_hooks():
         if getattr(robot, 'eef', None) is not None:
             # SO101 EEF must report the joint command it accepted: finish this one step as planned.
             return await execute(robot, action, step, robot_call, enabled)
-        # SO101 joint control: command the measured pose so the arm stops where it is.
-        hold = np.r_[obs.joints, obs.gripper].astype(np.float32)
+        # SO101 joint control: command the measured pose so the arm(s) stop where they are.
+        hold = so_hold(obs.joints, obs.gripper)
         S.held = (action, hold)
         return await execute(robot, hold, step, robot_call, enabled)
     ev.execute_robot_action_async = execute_unless_stopped
@@ -825,20 +1058,34 @@ PROMPTS_SYS = _Sys()
 def record_thread(form):
     # The Router assigns LLM policies to stations that offer LLM credentials, so offer them only when
     # this Policy Server serves an LLM policy; otherwise it would get a model it cannot run.
-    serves_llm = llm_policies()
+    if key_server_config() is not None and llm_policies():
+        S.set_run(phase='starting', side=None, message='Checking which keys are enabled…')
+        try:
+            check_key_server()  # a key may have been paused since the Setup page was checked
+        except Exception as e:
+            KEY_SERVER.clear()
+            print(f'Key server check failed: {type(e).__name__}: {e}')
+        if OFFLINE[0] and not form.get('resume') and (not KEY_SERVER or S.checks['keys']['status'] == 'fail'):
+            HW.release()  # offline mode could pick a policy without a usable key
+            return S.set_run(phase='error', message='Not started: an offline policy has no usable key. See API keys on the Setup page.')
+        if not KEY_SERVER and not vla_policies():
+            HW.release()
+            return S.set_run(phase='error', message='Not started: no LLM key is enabled on the key server or works on this station.')
+    keys, logins = trial_credentials() if llm_policies() else ({}, {})
     config = replace(CONFIG, track='open', instruction=form.get('instruction', '').strip(),
                      scene=form.get('scene', '').strip() or CONFIG.scene,
                      evaluator=form.get('evaluator', '').strip() or CONFIG.evaluator,
                      max_trial_steps=int(form.get('max_steps') or CONFIG.max_trial_steps),
-                     llm_api_keys={p: KEYS[p] for p in KEY_OK if p in KEYS} if serves_llm else {},
-                     llm_account_logins={'anthropic': 'claude-code'} if CLAUDE_LOGIN[0] and serves_llm else {})
+                     llm_api_keys=keys, llm_account_logins=logins)
     resume = form.get('resume') or None
     offline.ACTIVE = offline.is_offline(resume) if resume else OFFLINE[0]
+    mixed = MIXED[0] and not resume and not offline.ACTIVE  # a resumed eval keeps its Router mode
     S.set_run(phase='starting', side=None, step=0, max_steps=config.max_trial_steps, eval_id=resume,
               instruction=config.instruction, message='Picking two local policies at random…' if offline.ACTIVE
+              else 'Asking the Router for two policies from the mixed pool…' if mixed
               else 'Asking the Router for two policies…')
     try:
-        eval_id = record_evals.record(config, resume=resume, ask=PROMPTS.ask)
+        eval_id = record_evals.record(config, resume=resume, ask=PROMPTS.ask, mixed_open=mixed)
         if eval_id:
             S.set_run(phase='done', eval_id=eval_id, message='Both runs recorded. Score them now.')
         else:
@@ -984,6 +1231,32 @@ def set_offline(body: dict):
     return {'ok': True}
 
 
+def mixed_problem():
+    """Why this station's config cannot run mixed Open Track, or None when it can."""
+    try:
+        ev.validate_mixed_config(CONFIG)
+    except ValueError as e:
+        return str(e)
+    return None
+
+
+@app.post('/api/mixed')
+def set_mixed(body: dict):
+    if recording():
+        raise HTTPException(409, 'An evaluation is running')
+    on = bool(body.get('on'))
+    if on and not MIXED_ALLOWED[0]:
+        raise HTTPException(403, 'Remote inference is off: restart the station with --mixed-open to allow it')
+    if on and (problem := mixed_problem()):
+        raise HTTPException(400, f'Mixed pool is not available: {problem}')
+    MIXED[0] = on
+    with S.lock:
+        S.touch()
+    if not OFFLINE[0]:
+        threading.Thread(target=check_router, daemon=True).start()
+    return {'ok': True}
+
+
 @app.get('/api/thumb/{cam}.jpg')
 def thumb(cam: str):
     data = S.thumbs.get(cam)
@@ -1008,6 +1281,8 @@ def start_eval(form: dict):
         raise HTTPException(409, 'An evaluation is already running')
     if not form.get('resume') and not form.get('instruction', '').strip():
         raise HTTPException(400, 'Please type the task instruction')
+    if MIXED[0] and not OFFLINE[0] and not form.get('resume') and (problem := mixed_problem()):
+        raise HTTPException(400, f'Mixed pool is not available: {problem}')
     if CONFIG.recording and not shutil.which('ffmpeg'):
         raise HTTPException(400, 'ffmpeg is not installed, and recording needs it: sudo apt install ffmpeg')
     PREVIEW.stop()
@@ -1097,7 +1372,8 @@ def act_eval(eid: str, body: dict):
         form['task_difficulty'] = [body['task_difficulty']]
     try:
         rv.save(eid, form, require_difficulty=action == 'submit', b6=body.get('b6'),
-                require_b6=action == 'submit' and rv.requires_b6(eid))
+                # The client refuses to upload with blank event labels, so every online submit needs them.
+                require_b6=action == 'submit' and (not offline.is_offline(eid) or rv.requires_b6(eid)))
     except ValueError as e:
         raise HTTPException(400, f'Not saved: {e}')
     if action == 'submit':
@@ -1170,10 +1446,12 @@ def generate_feedback(eid: str, body: dict):
     prompt = FEEDBACK_PROMPT.format(task=a.get('task', {}).get('instruction', ''), scene=a.get('scene', '') or '-',
                                     factors=factors,
                                     sides='\n'.join(sides), preference=body.get('preference') or 'not chosen')
-    if not KEYS.get('anthropic'):
+    # With a relay, KEYS holds the relay key: use an official key from the keys file, if there is one.
+    key = source_env(ARGS.llm_keys).get('ANTHROPIC_API_KEY') if relay_url('anthropic') else KEYS.get('anthropic')
+    if not key:
         return {'feedback': feedback_via_claude_code(prompt)}
     import anthropic
-    client = anthropic.Anthropic(api_key=KEYS['anthropic'], timeout=120)
+    client = anthropic.Anthropic(api_key=key, timeout=120)
     try:
         response = client.messages.create(
             model='claude-haiku-5-5', max_tokens=16000, output_config={'effort': 'low'},
@@ -1216,7 +1494,8 @@ def video(eid: str, run_id: str, cam: str):
 def snapshot():
     with S.lock:
         return {'checks': S.checks, 'run': dict(S.run), 'prompt': S.prompt, 'log': list(S.log)[-200:],
-                'recording': recording(), 'thumbs': sorted(S.thumbs), 'keys': S.keys, 'offline': OFFLINE[0], 'preview': bool(PREVIEW.thread and PREVIEW.thread.is_alive())}
+                'recording': recording(), 'thumbs': sorted(S.thumbs), 'keys': S.keys, 'offline': OFFLINE[0],
+                'mixed': MIXED[0], 'mixed_allowed': MIXED_ALLOWED[0], 'preview': bool(PREVIEW.thread and PREVIEW.thread.is_alive())}
 
 
 @app.websocket('/ws')
@@ -1277,14 +1556,30 @@ def main():
                    help='env for the Claude Code login, used for Claude when no Anthropic key is saved')
     p.add_argument('--port', type=int, default=8770)
     p.add_argument('--offline', action='store_true', help='start in offline mode (no Router, nothing uploaded)')
+    p.add_argument('--mixed-open', action='store_true',
+                   help='allow remote inference: online evals may run A or B on a connected remote worker')
+    p.add_argument('--keep-days', type=int, default=KEEP_DAYS,
+                   help='at start, delete local evals not touched for this many days (default: %(default)s; 0: never)')
     ARGS = p.parse_args()
+    if ARGS.keep_days < 0:
+        p.error('--keep-days must be 0 or more')
     if not (ARGS.server_dir / ARGS.server_config).exists() and (CLIENT / ARGS.server_config).exists():
         ARGS.server_config = str((CLIENT / ARGS.server_config).resolve())
     OFFLINE[0] = ARGS.offline
     CONFIG = RobotClientConfig.from_yaml(ARGS.config)
+    if ARGS.mixed_open:
+        if problem := mixed_problem():
+            p.error(problem)
+        MIXED[0] = MIXED_ALLOWED[0] = True
     CLAUDE_ENV = source_env(ARGS.claude_env)
+    use_config_key_names(ARGS.config)
     env = source_env(ARGS.llm_keys)
-    KEYS.update({p: env[var] for p, (_, var) in PROVIDERS.items() if env.get(var)})
+    for p, (_, var) in PROVIDERS.items():
+        value = next((env[v] for v in (var, *KEY_ALIASES.get(var, ())) if env.get(v)), '')
+        if not value and p == 'dream':  # saved earlier straight into the Dream SDK's file
+            value = source_env(DREAM_CREDENTIALS).get('DREAM_API_KEY', '')
+        if value:
+            KEYS[p] = value
     os.environ.update({PROVIDERS[p][1]: k for p, k in KEYS.items()})
     rv.CONFIG = Path(ARGS.config).resolve()
     rv.ROOT = (CLIENT / CONFIG.evaluation_dir).resolve()
@@ -1293,6 +1588,7 @@ def main():
     os.chdir(CLIENT)
     sys.stdout, sys.stderr = Tee(sys.stdout), Tee(sys.stderr)
     install_hooks()
+    clean_old_evals(rv.ROOT, ARGS.keep_days, cache=rv.CACHE, skip_upload=CONFIG.skip_upload)
     print(f'Eval station: open http://127.0.0.1:{ARGS.port}  (Ctrl-C here stops it and the Policy Server)')
     uvicorn.run(app, host='127.0.0.1', port=ARGS.port, log_level='warning')
 

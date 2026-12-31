@@ -1,10 +1,11 @@
 """Offline mode: a stand-in for the Router when the rig has no internet.
 
 It picks two different local policies at random from the Policy Server config, as the Router would,
-and answers the client's Router calls on this computer. Nothing is sent anywhere: the eval stays in
-evaluation_dir under an ev_offline_ ID, with the policy behind each side in offline.json. Cloud LLM
-policies are left out because they need the internet. Any Router call this stand-in does not know
-(results, video or dataset uploads) raises instead of going out.
+and answers the client's Router calls on this computer. Nothing is sent to the Router: the eval stays
+in evaluation_dir under an ev_offline_ ID, with the policy behind each side in offline.json. The robot
+config's offline_policies lists the model names to pick from, LLMs included (they still call their
+provider, so they need the internet and an API key); without it, every local VLA. Any Router call this
+stand-in does not know (results, video or dataset uploads) raises instead of going out.
 """
 import asyncio
 import json
@@ -33,16 +34,25 @@ def is_offline(eval_id):
 def policies(server_config, config):
     """(name, model) for each local policy that fits this robot, model as the Router would send it."""
     raw = yaml.safe_load(Path(server_config).read_text())
+    wanted = config.offline_policies
     out = []
     for m in raw.get('models') or []:
-        if m.get('model_type', 'vla') != 'vla':
+        kind = m.get('model_type', 'vla')
+        if (m.get('name') not in wanted) if wanted else kind != 'vla':
             continue
         # Any control_hz: each run is paced at its own model's rate.
         if m.get('action_space') != 'joint_position' or int(m.get('action_dim', 0)) != ACTION_DIMS.get(config.robot_type):
             continue
-        out.append((m['name'], {k: m[k] for k in ('url', 'revision', 'action_space', 'action_dim',
-                                                   'control_hz', 'max_horizon')} | {'subfolder': ''}))
+        model = {k: m[k] for k in ('url', 'revision', 'action_space', 'action_dim', 'control_hz', 'max_horizon')}
+        # An LLM is identified by name as well (the Policy Server matches model_type and name too).
+        out.append((m['name'], model | ({'model_type': 'llm', 'name': m['name']} if kind == 'llm' else {'subfolder': ''})))
     return out
+
+
+def missing(server_config, config):
+    """offline_policies names with no usable entry in the Policy Server config for this robot."""
+    found = {name for name, _ in policies(server_config, config)}
+    return [name for name in config.offline_policies if name not in found]
 
 
 def load_state(folder):

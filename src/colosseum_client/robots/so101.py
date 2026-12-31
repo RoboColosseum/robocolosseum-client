@@ -7,6 +7,7 @@ Close returns to the pose measured at start-up, then releases motor torque.
 """
 import logging
 import time
+from pathlib import Path
 
 import numpy as np
 from PIL import Image
@@ -65,6 +66,8 @@ def _open_follower(port, robot_id, calibration_dir, cameras, max_relative_target
             camera_configs[role] = OpenCVCameraConfig(
                 index_or_path=int(camera_id) if camera_id.isdecimal() else camera_id,
                 width=width, height=height, fps=fps)
+    # The config gives a str; LeRobot calls Path methods on calibration_dir.
+    calibration_dir = Path(calibration_dir).expanduser() if calibration_dir else None
     for attempt in range(1, _CONNECT_ATTEMPTS + 1):
         follower = SO101Follower(SO101FollowerConfig(
             port=port, id=robot_id, calibration_dir=calibration_dir, cameras=camera_configs,

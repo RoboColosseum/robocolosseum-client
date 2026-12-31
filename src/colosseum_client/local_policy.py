@@ -40,6 +40,8 @@ async def capabilities(url):
 
 
 class LocalPolicyClient(ColosseumClient):
+    error_grace_s = 1.0
+
     def __init__(self, config, api_base, **kwargs):
         super().__init__(config.policy_server_url, '', '', **kwargs)
         parts = urlsplit(api_base)
@@ -160,7 +162,7 @@ class LocalPolicyClient(ColosseumClient):
                         parsed_extras = json.loads(raw_extras)
                         if isinstance(parsed_extras, dict):
                             extras = parsed_extras.get('observation_extras', [])
-                if not isinstance(extras, list) or not set(extras) <= {'depth'}:
+                if not isinstance(extras, list) or not set(extras) <= {'depth', 'history'}:
                     raise ProtocolError('Unsupported observation_extras in local readiness')
                 self.observation_extras = tuple(extras)
                 if self.use_local_action_contract:
@@ -281,7 +283,7 @@ class LocalPolicyClient(ColosseumClient):
                     error = pb.Error.FromString(frame.payload)
                     message = error.message.strip()
                     code = error.code.strip() or 'LOCAL_POLICY_ERROR'
-                    raise ProtocolError(f'Local inference failed: {code}{": " + message if message else ""}')
+                    raise ProtocolError(f'Inference failed: {code}{": " + message if message else ""}')
                 if frame.type == pb.LOCAL_CONTROL and getattr(self, '_recording_drain', None) is not None:
                     payload = json.loads(frame.payload)
                     future = self._recording_drain

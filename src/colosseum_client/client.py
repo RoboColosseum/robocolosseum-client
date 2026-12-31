@@ -107,6 +107,9 @@ class ColosseumClient:
         ready = await self._expect(pb.SESSION_READY)
         return pb.SessionReady.FromString(ready.payload)
 
+    # Extra wait for the policy server to say what went wrong when it hits the deadline itself.
+    error_grace_s = 0.0
+
     async def infer(self, observation: pb.Observation, *, deadline_ms: int = 1000) -> pb.ActionPlan:
         if self.connection is None or not self.session_id:
             raise RuntimeError("client is not connected to a policy session")
@@ -121,9 +124,11 @@ class ColosseumClient:
         )
         await self.connection.send(frame.SerializeToString())
         try:
-            response = await asyncio.wait_for(self._expect(pb.ACTION_PLAN), timeout=deadline_ms / 1000)
+            response = await asyncio.wait_for(self._expect(pb.ACTION_PLAN),
+                                              timeout=deadline_ms / 1000 + self.error_grace_s)
         except asyncio.TimeoutError as exc:
-            raise TimeoutError(f"inference deadline exceeded ({deadline_ms} ms)") from exc
+            raise TimeoutError(f"inference deadline exceeded ({deadline_ms} ms); the policy server sent no actions "
+                               "or error") from exc
         if response.sequence != sequence:
             raise ProtocolError(f"action sequence mismatch: expected {sequence}, got {response.sequence}")
         plan = pb.ActionPlan.FromString(response.payload)

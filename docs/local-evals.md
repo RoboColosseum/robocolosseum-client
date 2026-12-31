@@ -131,6 +131,22 @@ uv pip install --python .venv/bin/python -e '.[gui]'   # once
   policy. **Task done** ends a run the same way. A software button is not an emergency stop, so keep
   the physical stop within reach.
 - If the return to zero fails, the page asks you to retry, or to support the arms and release power.
+- **Offline** (header switch or `--offline`) uses no Router and uploads nothing. Each evaluation picks two
+  local policies at random: any VLA in the Policy Server config, or only the models that `offline_policies`
+  in the robot config names. LLMs can be listed too; they still call their provider, so they need the
+  internet and a working key. The Router check fails if a listed model is not in the Policy Server config.
+  ```yaml
+  offline_policies: [MODEL_NAME, ANOTHER_MODEL_NAME]   # Policy Server model names
+  ```
+- `--mixed-open` allows remote inference: the Router picks A and B from one pool, and each runs on this
+  station or on a connected remote worker. The **Mixed pool** switch in the header goes back to local
+  policies only. A resumed evaluation keeps its mode, and offline evaluations are never mixed.
+  `scripts/record_evals.py` takes the same flag.
+- **Old evaluations are deleted at start**, so camera frames do not fill the disk: every evaluation in
+  `evaluation_dir` that nothing has written to for 7 days, interrupted, discarded and offline ones included.
+  This cannot be undone. Evaluations waiting for review or submission, and submitted ones whose dataset is
+  not uploaded, stay and are listed in the terminal. `--keep-days N` changes the limit and `--keep-days 0`
+  turns it off; `scripts/run_nscc_eval.sh` takes the same option.
 
 ## 0. Check I2RT in the Client environment
 

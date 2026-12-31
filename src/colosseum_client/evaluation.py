@@ -1,12 +1,14 @@
 """Interactive Open/Fine-tuning evaluation with durable upload/result recovery."""
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 import os
 from urllib.parse import quote
@@ -23,14 +25,14 @@ import httpx
 import numpy as np
 
 from . import colosseum_pb2 as pb
-from .adapters import make_robot
+from .adapters import config_for_model, make_robot
 from .diagnostics import read_observation, execute_robot_action_async, close_resources, ACTION_EXECUTION_SKIPPED
 from .client import ColosseumClient, ProtocolError
 from .recording import TrialRecorder, OptionalRecording
 from .task_annotations import difficulty, exported_difficulties, set_difficulty
 from .http_diagnostics import log_http_error
 from .navigation import ROVER_TYPE
-from .robot_runner import action_chunk, protobuf_observation
+from .robot_runner import HISTORY_STEPS, action_chunk, add_history, protobuf_observation, wait_until_still
 
 
 def api_url(config):
@@ -435,7 +437,7 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
             )
         else:
             prepare_recording()
-            robot = await robot_call(robot_factory, config)
+            robot = await robot_call(robot_factory, config_for_model(config))
             if config.test:
                 # Remote deployments carry no model spec; give the synthetic robot its real contract.
                 from .adapters import remote_test_contract
@@ -473,7 +475,8 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                 if 'depth' in getattr(client, 'observation_extras', ()):
                     # Only sent to the local Policy Server; recordings stay RGB.
                     factory_options['depth'] = True
-                robot = await robot_call(robot_factory, config, **factory_options)
+                # Per-model adapter settings (adapter_config.model_overrides), e.g. step limits.
+                robot = await robot_call(robot_factory, config_for_model(config, client.model), **factory_options)
                 prepare_trial = getattr(robot, 'prepare_for_trial', None)
                 if prepare_trial is not None:
                     if not execute_action:
@@ -482,7 +485,9 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                 # Optional driver hook: a rig may start some models from their own home pose.
                 prepare = getattr(robot, 'prepare_for_model', None)
                 if prepare is not None and execute_action and not config.test:
-                    start_pose = await robot_call(prepare, client.model)
+                    # An async hook moves one tick per robot call, so a stop takes effect mid-move.
+                    start_pose = (await prepare(client.model, robot_call) if inspect.iscoroutinefunction(prepare)
+                                  else await robot_call(prepare, client.model))
                     if start_pose:
                         print(f'Moved to the start pose configured for {start_pose}.', flush=True)
             if config.test and local_mode:
@@ -515,7 +520,8 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                                          if local_mode and native_mode == 'eef_delta_pose'
                                          else 'post_ik_sent_joint_commands' if eef_control
                                          else 'policy_targets'),
-                    'joint_max_step': config.adapter_config.get('joint_max_step')})
+                    'joint_max_step': config_for_model(config, client.model if local_mode else None)
+                                      .adapter_config.get('joint_max_step')})
                 record_cameras = trial_cameras(config, task)
                 print(f"Recording cameras: {record_cameras} (Router task cameras: {task['cameras']})", flush=True)
                 source_video = (bool(getattr(config, 'roboeval_state_hz', 0)) and roboeval is not None
@@ -534,6 +540,8 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
             actions = None
             chunk_index = 0
             plan_done = False
+            # Only sent to a local Policy Server that asks for it; never recorded.
+            history = deque(maxlen=HISTORY_STEPS) if 'history' in getattr(client, 'observation_extras', ()) else None
             # Mobile bases run against a wall clock; arms keep their step limit unless the task sets one.
             navigation = task.get('navigation') or {}
             timeout_s = navigation.get('timeout_s', 300 if robot.action_space_name == 'base_velocity' else None)
@@ -556,14 +564,22 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                 current = await robot_call(read_observation, robot, step, 'step_start')
                 captured_at = time.monotonic()
                 if actions is None or chunk_index >= len(actions):
-                    encoding = config.image_encoding
-                    if encoding == 'png' and local_mode:
+                    if history is not None:
+                        current = await wait_until_still(
+                            partial(robot_call, read_observation, robot, step, 'step_start'), current, history)
+                        captured_at = time.monotonic()
+                    # Seventeen frames per camera: a model that asks for history gets them all as JPEG.
+                    encoding = config.image_encoding if history is None else 'jpeg'
+                    if local_mode and (encoding == 'png' or history is not None):
                         # Native PNG compression releases the GIL; don't block the
                         # asyncio stop/heartbeat handling during image preparation.
                         observation = await asyncio.to_thread(protobuf_observation, current,
-                            instruction=task['instruction'], control_step=step, image_encoding=encoding)
+                            instruction=task['instruction'], control_step=step, image_encoding=encoding,
+                            jpeg_quality=config.jpeg_quality)
                     else:
                         observation = protobuf_observation(current, instruction=task['instruction'], control_step=step, image_encoding='raw' if local_mode else config.image_encoding, jpeg_quality=config.jpeg_quality)
+                    if history:
+                        await asyncio.to_thread(add_history, observation, history, config.jpeg_quality)
                     request_at = time.monotonic()
                     provenance = (roboeval.call(getattr(robot, 'roboeval_observation_timing', lambda: {}))
                                   if roboeval is not None else {}) or {}
@@ -627,6 +643,8 @@ async def run_trial(config, assignment, run, path, api, *, robot_factory=make_ro
                                          action_executed_monotonic_s=executed_at)
                         else:
                             recorder.add(current, action, captured_at=captured_at)
+                if history is not None:
+                    history.append(current)
                 chunk_index += 1
                 step += 1
                 if plan_done:
